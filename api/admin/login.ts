@@ -983,6 +983,49 @@ function resolveHubUrl(record: any): string | undefined {
 
   /*
     ==================================================
+    ACTION: nsu_authorize_writing
+    Solo SUPERUSER proprietario: rinnova la scrittura di un
+    NSU locale esistente senza cambiare PIN, profilo o storie.
+    La nuova scadenza decorre dalla conferma del SU.
+    ==================================================
+  */
+  if (body?.action === "nsu_authorize_writing") {
+    const suAuth = verifySuBearer(req);
+    if (!suAuth.ok || !suAuth.su_name) {
+      return res.status(401).json({ error: "superuser only" });
+    }
+
+    const suName = suAuth.su_name;
+    const nsuId = normalizeNsuId(body.nsu_id);
+    const hours = Number(body.authorization_hours);
+    if (!nsuId || !Number.isInteger(hours) || hours < 1 || hours > 24) {
+      return res.status(400).json({ error: "nsu_id and authorization_hours (integer 1-24) required" });
+    }
+
+    // Il nome del SU proviene esclusivamente dal JWT verificato.
+    const key = KEY_NSU(suName, nsuId);
+    const stored = await redis.get<any>(key);
+    if (!stored) return res.status(404).json({ error: "nsu not found" });
+    if (stored.access_type === "remote") {
+      return res.status(409).json({ error: "authorization renewal is for local NSU only" });
+    }
+    if (!(stored.enabled === 1 || stored.enabled === "1" || stored.enabled === true)) {
+      return res.status(409).json({ error: "NSU disabled: enable before authorizing writing" });
+    }
+
+    const now = Date.now();
+    const writeAuthorizedUntil = new Date(now + hours * 60 * 60 * 1000).toISOString();
+    await redis.set(key, {
+      ...stored,
+      first_login_pending: false,
+      write_authorized_until: writeAuthorizedUntil,
+      updated_at: now,
+    });
+    return res.status(200).json({ success: true, write_authorized_until: writeAuthorizedUntil });
+  }
+
+  /*
+    ==================================================
     ACTION: nsu_reset_pin
     Solo SUPERUSER.
     ==================================================

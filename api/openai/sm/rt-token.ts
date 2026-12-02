@@ -55,7 +55,7 @@ const cors = Cors({
         const url = new URL(origin);
         isFantasmiaPreview =
           url.protocol === "https:" &&
-          /^fantasmia-[a-z0-9-]+-rogers-projects-68a7bd87\\.vercel\\.app$/i.test(url.hostname);
+          /^fantasmia-[a-z0-9-]+-rogers-projects-68a7bd87[.]vercel[.]app$/i.test(url.hostname);
       }
     } catch {
       isFantasmiaPreview = false;

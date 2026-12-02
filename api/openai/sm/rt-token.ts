@@ -46,7 +46,21 @@ const cors = Cors({
         "www.fantasmia.it",
 	  "fantasmia-5tcgfmiwp-rogers-projects-68a7bd87.vercel.app",
 	];
-    if (!origin || allowed.some((d) => (/* TRACE 2.1 */ __fantasmiaTracePoint("api/openai/sm/rt-token.ts","callback_L43_C33"), (origin.includes(d))))) callback(null, true);
+    // Le anteprime Vercel di Fantasmia hanno un nome variabile ad ogni deploy.
+    // Autorizziamo solo il progetto di proprietà previsto, con hostname esatto.
+    // Non usiamo un wildcard generico *.vercel.app.
+    let isFantasmiaPreview = false;
+    try {
+      if (origin) {
+        const url = new URL(origin);
+        isFantasmiaPreview =
+          url.protocol === "https:" &&
+          /^fantasmia-[a-z0-9-]+-rogers-projects-68a7bd87[.]vercel[.]app$/i.test(url.hostname);
+      }
+    } catch {
+      isFantasmiaPreview = false;
+    }
+    if (!origin || isFantasmiaPreview || allowed.some((d) => (/* TRACE 2.1 */ __fantasmiaTracePoint("api/openai/sm/rt-token.ts","callback_L43_C33"), (origin.includes(d))))) callback(null, true);
     else callback(new Error("Not allowed by CORS"));
   },
   methods: ["POST", "OPTIONS"],

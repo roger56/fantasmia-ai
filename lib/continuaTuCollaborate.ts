@@ -1,0 +1,267 @@
+/**
+ * FANTASMIA — CONTINUA TU — API COLLABORAZIONE (Preview TEST)
+ * Percorso: AI/lib/continuaTuCollaborate.ts
+ *
+ * POST JSON, `action`:
+ *  read    {story_id,access_token}
+ *  invite  {story_id,access_token,display_name}    SOLO autore creatore
+ *  start   {story_id,access_token}                 lock 15 minuti
+ *  renew   {story_id,access_token,lease_token}     rinnovo esplicito, niente polling
+ *  publish {story_id,access_token,lease_token,content}
+ *  finish  {story_id,access_token}                 SOLO creatore
+ *
+ * L'invito personale è una capability: un URL pubblico NON deve includere
+ * credenziali SU. Le stringhe segrete sono memorizzate solo sotto SHA-256.
+ * Questa API è disponibile soltanto su Vercel Preview.
+ * Nessun nuovo processo serverless: /api/admin/login è il dispatcher.
+ */
+import type { NextApiRequest, NextApiResponse } from "next";
+import crypto from "node:crypto";
+
+type Query = { query: string; params: string[] };
+type Result = { rows?: (string | null)[][] };
+const ALLOWED_ORIGINS: Array<string | RegExp> = [
+  /^https:\/\/fantasmia-[a-z0-9-]+-rogers-projects-68a7bd87\.vercel\.app$/,
+  /^https:\/\/fantasmia-web-[a-z0-9-]+\.vercel\.app$/,
+  "http://localhost:5173",
+];
+
+function hash(value: string) { return crypto.createHash("sha256").update(value).digest("hex"); }
+function tokenValid(s: unknown): s is string {
+  return typeof s === "string" && s.length >= 32 && s.length <= 160 && /^[a-zA-Z0-9_-]+$/.test(s);
+}
+function uuidValid(s: unknown): s is string {
+  return typeof s === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(s);
+}
+
+function cors(req: NextApiRequest, res: NextApiResponse): boolean {
+  const origin = String(req.headers.origin ?? "");
+  res.setHeader("Access-Control-Allow-Methods","POST,OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers","Content-Type");
+  res.setHeader("Vary","Origin");
+  if (!origin) return true;
+  if (!ALLOWED_ORIGINS.some((rule) => typeof rule === "string" ? origin === rule : rule.test(origin))) return false;
+  res.setHeader("Access-Control-Allow-Origin",origin);
+  return true;
+}
+
+/**
+ * Neon SQL over HTTPS.
+ * Ogni operazione di lettura/scrittura è una SINGOLA istruzione SQL atomica,
+ * anche con CTE. Non sono mai interpolate stringhe ricevute dal client.
+ */
+async function query(sql: string, params: string[]): Promise<Result> {
+  const connectionString = process.env.CONTINUA_TU_TEST_DATABASE_URL;
+  if (!connectionString) throw Error("CT_DB_NOT_CONFIGURED");
+  const parsed = new URL(connectionString);
+  if (!["postgresql:", "postgres:"].includes(parsed.protocol) ||
+      !/^([a-z0-9-]+\.)+neon\.tech$/i.test(parsed.hostname))
+    throw Error("CT_DB_INVALID_HOST");
+  const host = parsed.hostname.replace(/^[^.]+\./,"api.");
+  const response = await fetch("https://" + host + "/sql",{
+    method:"POST",
+    headers:{
+      "Neon-Connection-String":connectionString,
+      "Neon-Raw-Text-Output":"true",
+      "Neon-Array-Mode":"true",
+      "Content-Type":"application/json",
+    },
+    body:JSON.stringify({query:sql,params}),
+    signal:AbortSignal.timeout(10000),
+  });
+  if (!response.ok) throw Error("CT_QUERY_FAILED_" + response.status);
+  const result = await response.json() as Result;
+  if (!Array.isArray(result.rows)) throw Error("CT_RESPONSE_INVALID");
+  return result;
+}
+
+const accessFilter = `
+  i.story_id = $1 AND i.token_hash = $2 AND i.revoked_at IS NULL
+  AND i.expires_at > now() AND i.author_id IS NOT NULL
+`;
+
+/** Non espone mai il token degli altri autori. */
+export default async function continuaTuCollaborate(req:NextApiRequest,res:NextApiResponse) {
+  if (process.env.VERCEL_ENV !== "preview") return res.status(404).json({error:"Not found"});
+  if (!cors(req,res)) return res.status(403).json({error:"Origin not allowed"});
+  if (req.method === "OPTIONS") return res.status(204).end();
+  if (req.method !== "POST") return res.status(405).json({error:"Method not allowed"});
+  res.setHeader("Cache-Control","no-store");
+
+  try {
+    const body = typeof req.body === "string" ? JSON.parse(req.body) : req.body;
+    if (!body || typeof body !== "object" || !uuidValid(body.story_id) || !tokenValid(body.access_token))
+      return res.status(400).json({error:"Invalid story or personal invitation"});
+    const storyId: string = body.story_id;
+    const accessHash = hash(body.access_token);
+    const action = String(body.action || "");
+
+    if (action === "read") {
+      const result = await query(`
+        SELECT s.title,s.status,s.expires_at::text,a.display_name AS viewer_name,
+               a.id::text AS viewer_id,s.creator_author_id::text AS creator_id
+        FROM ct_invitations i
+        JOIN ct_authors a ON a.id=i.author_id AND a.story_id=i.story_id
+        JOIN ct_stories s ON s.id=i.story_id
+        WHERE ${accessFilter}
+        AND s.expires_at > now()
+      `,[storyId,accessHash]);
+      if (!result.rows?.length) return res.status(403).json({error:"Personal invitation invalid or expired"});
+      const [title,status,expiresAt,viewerName,viewerId,creatorId] = result.rows[0];
+      const rows = await query(`
+        SELECT c.sequence_number::text,c.content,a.display_name,
+               c.created_at::text,a.id::text
+        FROM ct_contributions c JOIN ct_authors a
+        ON a.id=c.author_id AND a.story_id=c.story_id
+        WHERE c.story_id=$1 ORDER BY c.sequence_number
+      `,[storyId]);
+      // Nessun polling: la pagina può aggiornarsi solo su iniziativa dell'utente.
+      const currentLock = await query(`
+        SELECT a.display_name,l.expires_at::text
+        FROM ct_write_locks l JOIN ct_authors a ON a.id=l.author_id
+        WHERE l.story_id=$1 AND l.expires_at>now()
+      `,[storyId]);
+      return res.status(200).json({
+        ok:true,story_id:storyId,title,status,expires_at:expiresAt,viewer_name:viewerName,
+        is_creator:viewerId===creatorId,
+        contributions:(rows.rows||[]).map(([sequence_number,content,author,created_at,author_id])=>({
+          sequence_number:Number(sequence_number),content,author,created_at,
+          is_mine:author_id===viewerId,
+        })),
+        writing:currentLock.rows?.length ? {
+          author:currentLock.rows[0][0],expires_at:currentLock.rows[0][1]
+        }:null,
+      });
+    }
+
+    if (action === "invite") {
+      const name = typeof body.display_name === "string" ? body.display_name.trim() : "";
+      if (!name || name.length>100) return res.status(400).json({error:"Invalid author name"});
+      const authorId=crypto.randomUUID();
+      const inviteId=crypto.randomUUID();
+      const invitation=crypto.randomBytes(32).toString("base64url");
+      const result=await query(`
+        WITH valid_creator AS (
+          SELECT s.id FROM ct_stories s
+          JOIN ct_invitations i ON i.story_id=s.id AND i.author_id=s.creator_author_id
+          WHERE s.id=$1 AND i.token_hash=$2 AND i.revoked_at IS NULL
+          AND i.expires_at>now() AND s.status='open' AND s.expires_at>now()
+        ), added_author AS (
+          INSERT INTO ct_authors(id,story_id,display_name,is_creator)
+          SELECT $3::uuid,id,$4,false FROM valid_creator
+          RETURNING id,story_id
+        ), added_invitation AS (
+          INSERT INTO ct_invitations(id,story_id,author_id,token_hash,expires_at)
+          SELECT $5::uuid,a.story_id,a.id,$6,s.expires_at
+          FROM added_author a JOIN ct_stories s ON s.id=a.story_id
+          RETURNING author_id
+        )
+        SELECT author_id::text FROM added_invitation
+      `,[storyId,accessHash,authorId,name,inviteId,hash(invitation)]);
+      if (!result.rows?.length) return res.status(403).json({error:"Creator authorization required"});
+      return res.status(201).json({ok:true,story_id:storyId,author_id:authorId,
+        display_name:name,invitation_token:invitation});
+    }
+
+    if (action === "start") {
+      const lease=crypto.randomBytes(32).toString("base64url");
+      const result=await query(`
+        INSERT INTO ct_write_locks(story_id,author_id,lock_token_hash,acquired_at,expires_at)
+        SELECT s.id,a.id,$3,now(),now()+interval '15 minutes'
+        FROM ct_stories s
+        JOIN ct_invitations i ON i.story_id=s.id
+        JOIN ct_authors a ON a.id=i.author_id AND a.story_id=s.id
+        WHERE ${accessFilter}
+          AND s.status='open' AND s.expires_at>now()
+          AND a.id IS DISTINCT FROM (
+            SELECT c.author_id FROM ct_contributions c WHERE c.story_id=s.id
+            ORDER BY c.sequence_number DESC LIMIT 1
+          )
+        ON CONFLICT (story_id) DO UPDATE SET
+          author_id=EXCLUDED.author_id,
+          lock_token_hash=EXCLUDED.lock_token_hash,
+          acquired_at=EXCLUDED.acquired_at,
+          expires_at=EXCLUDED.expires_at
+        WHERE ct_write_locks.expires_at<=now()
+        RETURNING expires_at::text
+      `,[storyId,accessHash,hash(lease)]);
+      if (!result.rows?.length) return res.status(409).json({
+        error:"Writing unavailable: active lease, closed story or same author as last contribution"
+      });
+      return res.status(200).json({ok:true,lease_token:lease,expires_at:result.rows[0][0]});
+    }
+
+    if (action === "renew") {
+      if (!tokenValid(body.lease_token)) return res.status(400).json({error:"Invalid lease"});
+      const result=await query(`
+        UPDATE ct_write_locks l SET expires_at=now()+interval '15 minutes'
+        FROM ct_invitations i,ct_stories s
+        WHERE l.story_id=$1 AND s.id=l.story_id AND i.story_id=l.story_id
+        AND i.author_id=l.author_id AND i.token_hash=$2 AND i.revoked_at IS NULL
+        AND i.expires_at>now() AND s.status='open' AND s.expires_at>now()
+        AND l.lock_token_hash=$3 AND l.expires_at>now()
+        RETURNING l.expires_at::text
+      `,[storyId,accessHash,hash(body.lease_token)]);
+      if (!result.rows?.length) return res.status(409).json({error:"Lease expired or not owned"});
+      return res.status(200).json({ok:true,expires_at:result.rows[0][0]});
+    }
+
+    if (action === "publish") {
+      if (!tokenValid(body.lease_token)) return res.status(400).json({error:"Invalid lease"});
+      const content=typeof body.content==="string" ? body.content.trim():"";
+      if (!content || content.length>10000) return res.status(400).json({error:"Invalid contribution"});
+      // DELETE ... RETURNING serializza il possesso del lock. Se una verifica
+      // fallisce, non compare alcun contributo; il client conserva il testo.
+      const result=await query(`
+        WITH owned_lease AS (
+          DELETE FROM ct_write_locks l
+          USING ct_invitations i,ct_stories s
+          WHERE l.story_id=$1 AND i.story_id=l.story_id AND s.id=l.story_id
+          AND i.author_id=l.author_id AND i.token_hash=$2
+          AND i.revoked_at IS NULL AND i.expires_at>now()
+          AND l.lock_token_hash=$3 AND l.expires_at>now()
+          AND s.status='open' AND s.expires_at>now()
+          RETURNING l.story_id,l.author_id
+        ), inserted AS (
+          INSERT INTO ct_contributions(id,story_id,author_id,sequence_number,content)
+          SELECT $4::uuid,l.story_id,l.author_id,
+              (SELECT COALESCE(MAX(c.sequence_number),0)+1
+               FROM ct_contributions c WHERE c.story_id=l.story_id),$5
+          FROM owned_lease l
+          WHERE l.author_id IS DISTINCT FROM (
+            SELECT c.author_id FROM ct_contributions c
+            WHERE c.story_id=l.story_id ORDER BY c.sequence_number DESC LIMIT 1
+          )
+          ON CONFLICT (story_id,sequence_number) DO NOTHING
+          RETURNING sequence_number
+        ) SELECT sequence_number::text FROM inserted
+      `,[storyId,accessHash,hash(body.lease_token),crypto.randomUUID(),content]);
+      if (!result.rows?.length) return res.status(409).json({error:"Lease invalid or contribution already published"});
+      return res.status(201).json({ok:true,sequence_number:Number(result.rows[0][0])});
+    }
+
+    if (action === "finish") {
+      const result=await query(`
+        UPDATE ct_stories s SET status='completed',completed_at=now(),updated_at=now()
+        WHERE s.id=$1 AND s.status='open' AND s.expires_at>now()
+        AND EXISTS (
+          SELECT 1 FROM ct_invitations i
+          WHERE i.story_id=s.id AND i.author_id=s.creator_author_id
+          AND i.token_hash=$2 AND i.revoked_at IS NULL AND i.expires_at>now()
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM ct_write_locks l
+          WHERE l.story_id=s.id AND l.expires_at>now()
+        )
+        RETURNING s.id::text
+      `,[storyId,accessHash]);
+      if (!result.rows?.length) return res.status(409).json({error:"Creator required, active writer or story already completed"});
+      return res.status(200).json({ok:true,status:"completed"});
+    }
+
+    return res.status(400).json({error:"Unknown action"});
+  } catch {
+    // Nessuna credenziale, testo o SQL negli errori pubblici.
+    return res.status(500).json({error:"Continua Tu test failed"});
+  }
+}

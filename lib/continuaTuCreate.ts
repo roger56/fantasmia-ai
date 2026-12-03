@@ -145,6 +145,11 @@ export default async function continuaTuCreateHandler(req: NextApiRequest, res: 
     const title = typeof body.title === "string" ? body.title.trim() : "";
     const content = typeof body.content === "string" ? body.content.trim() : "";
     const displayName = typeof body.display_name === "string" ? body.display_name.trim() : "";
+    // Per ogni storia il limite è registrato in Neon; il test NSU usa 4.
+    // Fino alla configurazione ADMIN/GHOST il server accetta 4..30.
+    const maxContributions = body.max_contributions === undefined ? 30 : body.max_contributions;
+    if (!Number.isInteger(maxContributions) || maxContributions < 4 || maxContributions > 30)
+      return res.status(400).json({ error: "max_contributions must be between 4 and 30" });
     if (!title || title.length > 150 || !content || content.length > 10000 ||
         !displayName || displayName.length > 100)
       return res.status(400).json({ error: "Invalid title, content or display_name" });
@@ -161,11 +166,11 @@ export default async function continuaTuCreateHandler(req: NextApiRequest, res: 
     await neonQueries([
       {
         query: nsu
-          ? "INSERT INTO ct_stories(id,title,status,creator_author_id,creator_identity_kind,creator_su_name,creator_nsu_id) VALUES ($1,$2,'open',$3,'NSU',$4,$5)"
-          : "INSERT INTO ct_stories(id,title,status,creator_author_id) VALUES ($1,$2,'open',$3)",
+          ? "INSERT INTO ct_stories(id,title,status,creator_author_id,creator_identity_kind,creator_su_name,creator_nsu_id,max_contributions) VALUES ($1,$2,'open',$3,'NSU',$4,$5,$6)"
+          : "INSERT INTO ct_stories(id,title,status,creator_author_id,max_contributions) VALUES ($1,$2,'open',$3,$4)",
         params: nsu
-          ? [storyId, title, authorId, nsu.suName, nsu.nsuId]
-          : [storyId, title, authorId],
+          ? [storyId, title, authorId, nsu.suName, nsu.nsuId, String(maxContributions)]
+          : [storyId, title, authorId, String(maxContributions)],
       },
       {
         query: "INSERT INTO ct_authors(id,story_id,display_name,is_creator) VALUES ($1,$2,$3,true)",
@@ -184,6 +189,7 @@ export default async function continuaTuCreateHandler(req: NextApiRequest, res: 
     return res.status(201).json({
       ok: true, story_id: storyId, author_id: authorId,
       creator_access_token: creatorToken, contribution_number: 1,
+      max_contributions: maxContributions,
       creator_identity_kind: nsu ? "NSU" : "SU_TEST",
       // Su/NSU identifiers non sono necessari in risposta: già nel JWT.
     });

@@ -3,12 +3,12 @@
  * Percorso: AI/lib/continuaTuCreate.ts
  *
  * Test iniziale: stato della connessione e creazione atomica di una storia.
- * Solo Preview: creazione NSU autenticato; SU ammesso per vecchi test.
+ * Solo Preview: creazione riservata a NSU remoto abbonato; SU NON ammesso.
  * Non accede a Redis; non modifica TRACE/rooms/login.
  * Non effettuare il merge prima dei test e dell'autorizzazione.
  *
  * GET  -> verifica connessione e presenza dello schema (nessun dato personale)
- * POST -> { title, content, display_name }, Authorization: Bearer <su_jwt>
+ * POST -> { title, content, display_name }, Authorization: Bearer <nsu_jwt>
  *         crea una storia, l'autore, il primo contributo e un invito personale
  *         in una singola transazione PostgreSQL.
  */
@@ -34,37 +34,6 @@ function cors(req: NextApiRequest, res: NextApiResponse): boolean {
   )) return false;
   res.setHeader("Access-Control-Allow-Origin", origin);
   return true;
-}
-
-// Verifica esplicita HMAC del JWT già emesso da api/admin/login.ts.
-// Nessun nuovo tipo di token e nessuna nuova interrogazione a Redis.
-function authenticatedSu(req: NextApiRequest): string | null {
-  const header = String(req.headers.authorization ?? "");
-  if (!header.startsWith("Bearer ")) return null;
-  const segments = header.slice(7).split(".");
-  if (segments.length !== 3 || !segments.every(Boolean)) return null;
-  const [headerPart, payloadPart, signature] = segments;
-  const secret = process.env.ADMIN_JWT_SECRET;
-  if (!secret) return null;
-  const expected = crypto.createHmac("sha256", secret)
-    .update(headerPart + "." + payloadPart).digest("base64url");
-  const providedBuffer = Buffer.from(signature);
-  const expectedBuffer = Buffer.from(expected);
-  if (providedBuffer.length !== expectedBuffer.length ||
-      !crypto.timingSafeEqual(providedBuffer, expectedBuffer)) return null;
-  try {
-    const jwtHeader = JSON.parse(Buffer.from(headerPart, "base64url").toString("utf8"));
-    const claims = JSON.parse(Buffer.from(payloadPart, "base64url").toString("utf8"));
-    if (jwtHeader.alg !== "HS256" ||
-        claims.role !== "SUPERUSER" ||
-        typeof claims.exp !== "number" ||
-        claims.exp * 1000 <= Date.now() ||
-        typeof claims.su_name !== "string" ||
-        !claims.su_name.trim()) return null;
-    return claims.su_name.trim();
-  } catch {
-    return null;
-  }
 }
 
 type Query = { query: string; params: string[] };
@@ -123,21 +92,33 @@ export default async function continuaTuCreateHandler(req: NextApiRequest, res: 
     if (req.method === "GET") {
       // Verifica schema senza creare storie o leggere dati degli autori.
       const [result] = await neonQueries([{
-        query: "SELECT (to_regclass('public.ct_stories') IS NOT NULL AND to_regclass('public.ct_authors') IS NOT NULL AND to_regclass('public.ct_contributions') IS NOT NULL AND to_regclass('public.ct_invitations') IS NOT NULL AND to_regclass('public.ct_write_locks') IS NOT NULL)::text AS schema_ready",
+        query: "SELECT (to_regclass('public.ct_stories') IS NOT NULL AND to_regclass('public.ct_authors') IS NOT NULL AND to_regclass('public.ct_contributions') IS NOT NULL AND to_regclass('public.ct_invitations') IS NOT NULL AND to_regclass('public.ct_write_locks') IS NOT NULL)::text AS schema_ready, EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='ct_stories' AND column_name='max_contributions')::text AS max_contributions_ready",
         params: [],
       }]);
       const schemaReady = result.rows?.[0]?.[0] === "true";
-      return res.status(schemaReady ? 200 : 503)
-        .json({ ok: schemaReady, mode: "preview", schema_ready: schemaReady });
+      const limitColumnReady = result.rows?.[0]?.[1] === "true";
+      const ready = schemaReady && limitColumnReady;
+      return res.status(ready ? 200 : 503)
+        .json({ ok: ready, mode: "preview", schema_ready: schemaReady,
+          max_contributions_ready: limitColumnReady,
+          ...(!limitColumnReady ? {error:"Neon TEST: missing max_contributions column; run the migration SQL"} : {}) });
     }
 
-    // Creazione NSU: identità derivata dal JWT firmato, mai dichiarata
-    // dal browser. Il SU rimane ammesso SOLTANTO per i test storici; non
-    // riceve una proprietà AM e non potrà archiviare come NSU.
+    // Solo un NSU remoto (utente abbonato) puo' creare storie.
+    // La firma JWT e la scadenza sono verificate dal backend. Un SU o NSU
+    // locale/temporaneo non puo' ottenere una storia cambiando il client.
     const nsu = authenticatedNsu(req);
-    const suName = authenticatedSu(req);
-    if (!nsu && !suName)
-      return res.status(401).json({ error: "Authenticated NSU required (or SU in Preview test)" });
+    if (!nsu) return res.status(401).json({error:"Authenticated NSU session required"});
+    if (nsu.accessType !== "remote")
+      return res.status(403).json({error:"Continua Tu: creation reserved for remote subscriber NSU"});
+
+    // Diagnosi non distruttiva: prima di un INSERT, verifica la migrazione.
+    const [schemaCheck] = await neonQueries([{
+      query:"SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='ct_stories' AND column_name='max_contributions')::text",
+      params:[]
+    }]);
+    if (schemaCheck.rows?.[0]?.[0] !== "true")
+      return res.status(503).json({error:"Neon TEST schema not updated: max_contributions column missing"});
 
     const body = typeof req.body === "string" ? JSON.parse(req.body) : req.body;
     if (!body || typeof body !== "object")
@@ -165,12 +146,8 @@ export default async function continuaTuCreateHandler(req: NextApiRequest, res: 
     // Tutte e quattro le INSERT sono atomiche: nessun record orfano.
     await neonQueries([
       {
-        query: nsu
-          ? "INSERT INTO ct_stories(id,title,status,creator_author_id,creator_identity_kind,creator_su_name,creator_nsu_id,max_contributions) VALUES ($1,$2,'open',$3,'NSU',$4,$5,$6)"
-          : "INSERT INTO ct_stories(id,title,status,creator_author_id,max_contributions) VALUES ($1,$2,'open',$3,$4)",
-        params: nsu
-          ? [storyId, title, authorId, nsu.suName, nsu.nsuId, String(maxContributions)]
-          : [storyId, title, authorId, String(maxContributions)],
+        query: "INSERT INTO ct_stories(id,title,status,creator_author_id,creator_identity_kind,creator_su_name,creator_nsu_id,max_contributions) VALUES ($1,$2,'open',$3,'NSU',$4,$5,$6)",
+        params: [storyId, title, authorId, nsu.suName, nsu.nsuId, String(maxContributions)],
       },
       {
         query: "INSERT INTO ct_authors(id,story_id,display_name,is_creator) VALUES ($1,$2,$3,true)",
@@ -190,7 +167,7 @@ export default async function continuaTuCreateHandler(req: NextApiRequest, res: 
       ok: true, story_id: storyId, author_id: authorId,
       creator_access_token: creatorToken, contribution_number: 1,
       max_contributions: maxContributions,
-      creator_identity_kind: nsu ? "NSU" : "SU_TEST",
+      creator_identity_kind: "NSU",
       // Su/NSU identifiers non sono necessari in risposta: già nel JWT.
     });
   } catch (error) {
@@ -198,6 +175,8 @@ export default async function continuaTuCreateHandler(req: NextApiRequest, res: 
     const errorCode = error instanceof Error ? error.message : "UNKNOWN";
     if (errorCode === "CT_DB_NOT_CONFIGURED")
       return res.status(503).json({ error: "Preview database not configured" });
-    return res.status(500).json({ error: "Continua Tu test API failed" });
+    // Log solo codice, non SQL, dati personali, token o connection string.
+    console.error("[CT_CREATE_TEST] "+(/^[A-Z0-9_]+$/.test(errorCode) ? errorCode : "INTERNAL_ERROR"));
+    return res.status(500).json({ error: "Continua Tu test API failed; CT_CREATE_INTERNAL" });
   }
 }

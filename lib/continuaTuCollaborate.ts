@@ -20,6 +20,9 @@ import crypto from "node:crypto";
 
 type Query = { query: string; params: string[] };
 type Result = { rows?: (string | null)[][] };
+// Valore provvisorio per il test; in versione definitiva sarà letto dalla
+// configurazione ADMIN/SU (incluso GHOST) e fissato sulla singola storia.
+const MAX_CONTRIBUTIONS_TEST = 30;
 const ALLOWED_ORIGINS: Array<string | RegExp> = [
   /^https:\/\/fantasmia-[a-z0-9-]+-rogers-projects-68a7bd87\.vercel\.app$/,
   /^https:\/\/fantasmia-web-[a-z0-9-]+\.vercel\.app$/,
@@ -123,6 +126,8 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
       `,[storyId]);
       return res.status(200).json({
         ok:true,story_id:storyId,title,status,expires_at:expiresAt,viewer_name:viewerName,
+        contributions_max:MAX_CONTRIBUTIONS_TEST,
+        contributions_count:(rows.rows||[]).length,
         is_creator:viewerId===creatorId,
         contributions:(rows.rows||[]).map(([sequence_number,content,author,created_at,author_id])=>({
           sequence_number:Number(sequence_number),content,author,created_at,
@@ -174,6 +179,7 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
         JOIN ct_authors a ON a.id=i.author_id AND a.story_id=s.id
         WHERE ${accessFilter}
           AND s.status='open' AND s.expires_at>now()
+          AND (SELECT COUNT(*) FROM ct_contributions c WHERE c.story_id=s.id) < 30
           AND a.id IS DISTINCT FROM (
             SELECT c.author_id FROM ct_contributions c WHERE c.story_id=s.id
             ORDER BY c.sequence_number DESC LIMIT 1
@@ -229,7 +235,8 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
               (SELECT COALESCE(MAX(c.sequence_number),0)+1
                FROM ct_contributions c WHERE c.story_id=l.story_id),$5
           FROM owned_lease l
-          WHERE l.author_id IS DISTINCT FROM (
+          WHERE (SELECT COUNT(*) FROM ct_contributions c WHERE c.story_id=l.story_id) < 30
+          AND l.author_id IS DISTINCT FROM (
             SELECT c.author_id FROM ct_contributions c
             WHERE c.story_id=l.story_id ORDER BY c.sequence_number DESC LIMIT 1
           )
@@ -237,7 +244,7 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
           RETURNING sequence_number
         ) SELECT sequence_number::text FROM inserted
       `,[storyId,accessHash,hash(body.lease_token),crypto.randomUUID(),content]);
-      if (!result.rows?.length) return res.status(409).json({error:"Lease invalid or contribution already published"});
+      if (!result.rows?.length) return res.status(409).json({error:"Lease invalid, contribution already published or maximum 30 contributions reached"});
       return res.status(201).json({ok:true,sequence_number:Number(result.rows[0][0])});
     }
 

@@ -3,6 +3,8 @@
  * Il solo URL diagnostico viene riscritto qui da Vercel; login e altre action
  * mantengono il percorso originale. Nessuna nuova funzione serverless. */
 import traceEndpoint from '../../lib/traceEndpoint.js';
+// Modulo Continua Tu isolato: riutilizza questa funzione serverless nel piano Hobby.
+import continuaTuCreateHandler from '../../lib/continuaTuCreate.js';
 /** FANTASMIA TRACE 5B-R2 / 2.1 — AI/api/admin/login.ts.
  * Solo osservatori di ingresso/errori; argomenti e risultati originali conservati. */
 import {tracePoint as __fantasmiaTracePoint,withTrace as __fantasmiaWithTrace,withTraceRequest as __fantasmiaWithTraceRequest} from "../../lib/traceRuntime.js";
@@ -522,6 +524,8 @@ function resolveHubUrl(record: any): string | undefined {
   res: NextApiResponse<ApiOk | ApiErr>
 ) {
   // Dispatch diagnostico separato prima di qualsiasi logica di autenticazione.
+  // Solo rewrite /api/continua-tu/create: non altera le azioni login esistenti.
+  if (req.query?.__fantasmia_ct_create_endpoint === '1') return continuaTuCreateHandler(req,res);
   if (req.query?.__fantasmia_trace_endpoint === '1') return traceEndpoint(req,res);
 /* TRACE 2.1 */ __fantasmiaTracePoint("api/admin/login.ts","handler_L475_C1");
 

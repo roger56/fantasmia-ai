@@ -24,7 +24,6 @@ type Query = { query: string; params: string[] };
 type Result = { rows?: (string | null)[][] };
 // Valore provvisorio per il test; in versione definitiva sarà letto dalla
 // configurazione ADMIN/SU (incluso GHOST) e fissato sulla singola storia.
-const MAX_CONTRIBUTIONS_TEST = 30;
 const MAX_AUTHORS_TEST = 10;
 const ALLOWED_ORIGINS: Array<string | RegExp> = [
   /^https:\/\/fantasmia-[a-z0-9-]+-rogers-projects-68a7bd87\.vercel\.app$/,
@@ -152,7 +151,7 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
         UPDATE ct_stories s
         SET status='completed',completed_at=now(),updated_at=now()
         WHERE s.id=$1 AND s.status='open' AND s.expires_at>now()
-        AND (SELECT COUNT(*) FROM ct_contributions c WHERE c.story_id=s.id) >= 30
+        AND (SELECT COUNT(*) FROM ct_contributions c WHERE c.story_id=s.id) >= s.max_contributions
         AND EXISTS (
           SELECT 1 FROM ct_invitations i
           WHERE i.story_id=s.id AND i.token_hash=$2 AND i.revoked_at IS NULL
@@ -163,7 +162,8 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
       const result = await query(`
         SELECT s.title,s.status,s.expires_at::text,a.display_name AS viewer_name,
                a.id::text AS viewer_id,s.creator_author_id::text AS creator_id,
-               (SELECT COUNT(*) FROM ct_authors aa WHERE aa.story_id=s.id)::text
+               (SELECT COUNT(*) FROM ct_authors aa WHERE aa.story_id=s.id)::text,
+               s.max_contributions::text
         FROM ct_invitations i
         JOIN ct_authors a ON a.id=i.author_id AND a.story_id=i.story_id
         JOIN ct_stories s ON s.id=i.story_id
@@ -171,7 +171,7 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
         AND s.expires_at > now()
       `,[storyId,accessHash]);
       if (!result.rows?.length) return res.status(403).json({error:"Personal invitation invalid or expired"});
-      const [title,status,expiresAt,viewerName,viewerId,creatorId,authorCount] = result.rows[0];
+      const [title,status,expiresAt,viewerName,viewerId,creatorId,authorCount,maxContributions] = result.rows[0];
       const rows = await query(`
         SELECT c.sequence_number::text,c.content,a.display_name,
                c.created_at::text,a.id::text
@@ -187,7 +187,7 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
       `,[storyId]);
       return res.status(200).json({
         ok:true,story_id:storyId,title,status,expires_at:expiresAt,viewer_name:viewerName,
-        contributions_max:MAX_CONTRIBUTIONS_TEST,
+        contributions_max:Number(maxContributions),
         authors_max:MAX_AUTHORS_TEST,
         authors_count:Number(authorCount),
         contributions_count:(rows.rows||[]).length,
@@ -215,7 +215,7 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
           JOIN ct_authors inviter ON inviter.id=i.author_id AND inviter.story_id=s.id
           WHERE s.id=$1 AND i.token_hash=$2 AND i.revoked_at IS NULL
           AND i.expires_at>now() AND s.status='open' AND s.expires_at>now()
-          AND (SELECT COUNT(*) FROM ct_contributions c WHERE c.story_id=s.id) < 30
+          AND (SELECT COUNT(*) FROM ct_contributions c WHERE c.story_id=s.id) < s.max_contributions
           AND (SELECT COUNT(*) FROM ct_authors aa WHERE aa.story_id=s.id) < 10
         ), added_author AS (
           INSERT INTO ct_authors(id,story_id,display_name,is_creator)
@@ -229,7 +229,7 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
         )
         SELECT author_id::text FROM added_invitation
       `,[storyId,accessHash,authorId,name,inviteId,hash(invitation)]);
-      if (!result.rows?.length) return res.status(409).json({error:"Invitation unavailable: story closed, 30 contributions or 10 authors reached, or invalid personal link"});
+      if (!result.rows?.length) return res.status(409).json({error:"Invitation unavailable: story closed, maximum contributions or 10 authors reached, or invalid personal link"});
       return res.status(201).json({ok:true,story_id:storyId,author_id:authorId,
         display_name:name,invitation_token:invitation});
     }
@@ -244,7 +244,7 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
         JOIN ct_authors a ON a.id=i.author_id AND a.story_id=s.id
         WHERE ${accessFilter}
           AND s.status='open' AND s.expires_at>now()
-          AND (SELECT COUNT(*) FROM ct_contributions c WHERE c.story_id=s.id) < 30
+          AND (SELECT COUNT(*) FROM ct_contributions c WHERE c.story_id=s.id) < s.max_contributions
           AND a.id IS DISTINCT FROM (
             SELECT c.author_id FROM ct_contributions c WHERE c.story_id=s.id
             ORDER BY c.sequence_number DESC LIMIT 1
@@ -300,7 +300,7 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
               (SELECT COALESCE(MAX(c.sequence_number),0)+1
                FROM ct_contributions c WHERE c.story_id=l.story_id),$5
           FROM owned_lease l
-          WHERE (SELECT COUNT(*) FROM ct_contributions c WHERE c.story_id=l.story_id) < 30
+          WHERE (SELECT COUNT(*) FROM ct_contributions c WHERE c.story_id=l.story_id) < (SELECT ss.max_contributions FROM ct_stories ss WHERE ss.id=l.story_id)
           AND l.author_id IS DISTINCT FROM (
             SELECT c.author_id FROM ct_contributions c
             WHERE c.story_id=l.story_id ORDER BY c.sequence_number DESC LIMIT 1
@@ -311,11 +311,11 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
           UPDATE ct_stories s
           SET status='completed',completed_at=now(),updated_at=now()
           FROM inserted i
-          WHERE s.id=i.story_id AND i.sequence_number>=30 AND s.status='open'
+          WHERE s.id=i.story_id AND i.sequence_number>=s.max_contributions AND s.status='open'
           RETURNING s.id
         ) SELECT sequence_number::text FROM inserted
       `,[storyId,accessHash,hash(body.lease_token),crypto.randomUUID(),content]);
-      if (!result.rows?.length) return res.status(409).json({error:"Lease invalid, contribution already published or maximum 30 contributions reached"});
+      if (!result.rows?.length) return res.status(409).json({error:"Lease invalid, contribution already published or maximum contributions reached"});
       return res.status(201).json({ok:true,sequence_number:Number(result.rows[0][0])});
     }
 

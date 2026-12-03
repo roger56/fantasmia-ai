@@ -3,7 +3,7 @@
  * Percorso: AI/lib/continuaTuCreate.ts
  *
  * Test iniziale: stato della connessione e creazione atomica di una storia.
- * Solo ambiente Vercel Preview e solo SU con JWT autentico.
+ * Solo Preview: creazione NSU autenticato; SU ammesso per vecchi test.
  * Non accede a Redis; non modifica TRACE/rooms/login.
  * Non effettuare il merge prima dei test e dell'autorizzazione.
  *
@@ -14,6 +14,7 @@
  */
 import type { NextApiRequest, NextApiResponse } from "next";
 import crypto from "node:crypto";
+import { authenticatedNsu } from "./continuaTuIdentity.js";
 
 // Solo le anteprime del progetto WEB; il wildcard *.vercel.app NON è accettato.
 const ALLOWED_ORIGINS = [
@@ -130,10 +131,13 @@ export default async function continuaTuCreateHandler(req: NextApiRequest, res: 
         .json({ ok: schemaReady, mode: "preview", schema_ready: schemaReady });
     }
 
-    // TEST API 1: inizialmente SOLO SU autenticato; per NSU serve una verifica
-    // ulteriore dell'autorizzazione temporale, da aggiungere in fase successiva.
+    // Creazione NSU: identità derivata dal JWT firmato, mai dichiarata
+    // dal browser. Il SU rimane ammesso SOLTANTO per i test storici; non
+    // riceve una proprietà AM e non potrà archiviare come NSU.
+    const nsu = authenticatedNsu(req);
     const suName = authenticatedSu(req);
-    if (!suName) return res.status(401).json({ error: "SU authentication required" });
+    if (!nsu && !suName)
+      return res.status(401).json({ error: "Authenticated NSU required (or SU in Preview test)" });
 
     const body = typeof req.body === "string" ? JSON.parse(req.body) : req.body;
     if (!body || typeof body !== "object")
@@ -156,8 +160,12 @@ export default async function continuaTuCreateHandler(req: NextApiRequest, res: 
     // Tutte e quattro le INSERT sono atomiche: nessun record orfano.
     await neonQueries([
       {
-        query: "INSERT INTO ct_stories(id,title,status,creator_author_id) VALUES ($1,$2,'open',$3)",
-        params: [storyId, title, authorId],
+        query: nsu
+          ? "INSERT INTO ct_stories(id,title,status,creator_author_id,creator_identity_kind,creator_su_name,creator_nsu_id) VALUES ($1,$2,'open',$3,'NSU',$4,$5)"
+          : "INSERT INTO ct_stories(id,title,status,creator_author_id) VALUES ($1,$2,'open',$3)",
+        params: nsu
+          ? [storyId, title, authorId, nsu.suName, nsu.nsuId]
+          : [storyId, title, authorId],
       },
       {
         query: "INSERT INTO ct_authors(id,story_id,display_name,is_creator) VALUES ($1,$2,$3,true)",
@@ -176,7 +184,8 @@ export default async function continuaTuCreateHandler(req: NextApiRequest, res: 
     return res.status(201).json({
       ok: true, story_id: storyId, author_id: authorId,
       creator_access_token: creatorToken, contribution_number: 1,
-      created_by_su: suName,
+      creator_identity_kind: nsu ? "NSU" : "SU_TEST",
+      // Su/NSU identifiers non sono necessari in risposta: già nel JWT.
     });
   } catch (error) {
     // Nessun dettaglio SQL, token o connection string nel messaggio pubblico.

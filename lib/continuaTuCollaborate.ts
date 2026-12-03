@@ -23,6 +23,7 @@ type Result = { rows?: (string | null)[][] };
 // Valore provvisorio per il test; in versione definitiva sarà letto dalla
 // configurazione ADMIN/SU (incluso GHOST) e fissato sulla singola storia.
 const MAX_CONTRIBUTIONS_TEST = 30;
+const MAX_AUTHORS_TEST = 10;
 const ALLOWED_ORIGINS: Array<string | RegExp> = [
   /^https:\/\/fantasmia-[a-z0-9-]+-rogers-projects-68a7bd87\.vercel\.app$/,
   /^https:\/\/fantasmia-web-[a-z0-9-]+\.vercel\.app$/,
@@ -100,9 +101,26 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
     const action = String(body.action || "");
 
     if (action === "read") {
+      // Riconcilia anche storie di test già giunte a 30 contributi prima
+      // dell'introduzione della chiusura automatica. Autorizzazione personale
+      // obbligatoria e aggiornamento idempotente (solo se ancora 'open').
+      // Questa è un'azione esplicita di lettura, NON un polling.
+      await query(`
+        UPDATE ct_stories s
+        SET status='completed',completed_at=now(),updated_at=now()
+        WHERE s.id=$1 AND s.status='open' AND s.expires_at>now()
+        AND (SELECT COUNT(*) FROM ct_contributions c WHERE c.story_id=s.id) >= 30
+        AND EXISTS (
+          SELECT 1 FROM ct_invitations i
+          WHERE i.story_id=s.id AND i.token_hash=$2 AND i.revoked_at IS NULL
+          AND i.expires_at>now() AND i.author_id IS NOT NULL
+        )
+        RETURNING s.id::text
+      `,[storyId,accessHash]);
       const result = await query(`
         SELECT s.title,s.status,s.expires_at::text,a.display_name AS viewer_name,
-               a.id::text AS viewer_id,s.creator_author_id::text AS creator_id
+               a.id::text AS viewer_id,s.creator_author_id::text AS creator_id,
+               (SELECT COUNT(*) FROM ct_authors aa WHERE aa.story_id=s.id)::text
         FROM ct_invitations i
         JOIN ct_authors a ON a.id=i.author_id AND a.story_id=i.story_id
         JOIN ct_stories s ON s.id=i.story_id
@@ -110,7 +128,7 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
         AND s.expires_at > now()
       `,[storyId,accessHash]);
       if (!result.rows?.length) return res.status(403).json({error:"Personal invitation invalid or expired"});
-      const [title,status,expiresAt,viewerName,viewerId,creatorId] = result.rows[0];
+      const [title,status,expiresAt,viewerName,viewerId,creatorId,authorCount] = result.rows[0];
       const rows = await query(`
         SELECT c.sequence_number::text,c.content,a.display_name,
                c.created_at::text,a.id::text
@@ -127,6 +145,8 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
       return res.status(200).json({
         ok:true,story_id:storyId,title,status,expires_at:expiresAt,viewer_name:viewerName,
         contributions_max:MAX_CONTRIBUTIONS_TEST,
+        authors_max:MAX_AUTHORS_TEST,
+        authors_count:Number(authorCount),
         contributions_count:(rows.rows||[]).length,
         is_creator:viewerId===creatorId,
         contributions:(rows.rows||[]).map(([sequence_number,content,author,created_at,author_id])=>({
@@ -152,6 +172,8 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
           JOIN ct_authors inviter ON inviter.id=i.author_id AND inviter.story_id=s.id
           WHERE s.id=$1 AND i.token_hash=$2 AND i.revoked_at IS NULL
           AND i.expires_at>now() AND s.status='open' AND s.expires_at>now()
+          AND (SELECT COUNT(*) FROM ct_contributions c WHERE c.story_id=s.id) < 30
+          AND (SELECT COUNT(*) FROM ct_authors aa WHERE aa.story_id=s.id) < 10
         ), added_author AS (
           INSERT INTO ct_authors(id,story_id,display_name,is_creator)
           SELECT $3::uuid,id,$4,false FROM valid_inviter
@@ -164,7 +186,7 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
         )
         SELECT author_id::text FROM added_invitation
       `,[storyId,accessHash,authorId,name,inviteId,hash(invitation)]);
-      if (!result.rows?.length) return res.status(403).json({error:"Valid author invitation required"});
+      if (!result.rows?.length) return res.status(409).json({error:"Invitation unavailable: story closed, 30 contributions or 10 authors reached, or invalid personal link"});
       return res.status(201).json({ok:true,story_id:storyId,author_id:authorId,
         display_name:name,invitation_token:invitation});
     }
@@ -241,7 +263,13 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
             WHERE c.story_id=l.story_id ORDER BY c.sequence_number DESC LIMIT 1
           )
           ON CONFLICT (story_id,sequence_number) DO NOTHING
-          RETURNING sequence_number
+          RETURNING sequence_number,story_id
+        ), completed AS (
+          UPDATE ct_stories s
+          SET status='completed',completed_at=now(),updated_at=now()
+          FROM inserted i
+          WHERE s.id=i.story_id AND i.sequence_number>=30 AND s.status='open'
+          RETURNING s.id
         ) SELECT sequence_number::text FROM inserted
       `,[storyId,accessHash,hash(body.lease_token),crypto.randomUUID(),content]);
       if (!result.rows?.length) return res.status(409).json({error:"Lease invalid, contribution already published or maximum 30 contributions reached"});

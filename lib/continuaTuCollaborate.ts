@@ -120,9 +120,39 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
         AND i.token_hash=$2 AND i.revoked_at IS NULL
         AND i.expires_at>now() AND s.expires_at>now()
       `,[storyId,accessHash,owner.suName,owner.nsuId]);
-      if(!owned.rows?.length) return res.status(403).json({
-        error:"Only the authenticated original NSU creator can export a completed story"
-      });
+      if(!owned.rows?.length) {
+        // Diagnostica sicura SOLO Preview: l'NSU ha già dimostrato di
+        // possedere un JWT firmato. Indichiamo quale condizione non coincide
+        // senza restituire alcun identificativo, token, alias o contenuto.
+        // Il primo controllo attribuisce la storia al JWT prima di
+        // distinguere tra link del creatore e link di un autore invitato.
+        const ownership=await query(`
+          SELECT s.status,s.expires_at>now() AS valid_story
+          FROM ct_stories s
+          WHERE s.id=$1 AND s.creator_identity_kind='NSU'
+            AND s.creator_su_name=$2 AND s.creator_nsu_id=$3
+        `,[storyId,owner.suName,owner.nsuId]);
+        if(!ownership.rows?.length) return res.status(403).json({
+          error:"CT_ARCHIVE_OWNER_MISMATCH: questa storia non appartiene all'NSU server attualmente autenticato"
+        });
+        if(ownership.rows[0][0]!=="completed") return res.status(409).json({
+          error:"CT_ARCHIVE_NOT_COMPLETED: la storia non risulta conclusa"
+        });
+        if(ownership.rows[0][1]!=="true") return res.status(403).json({
+          error:"CT_ARCHIVE_STORY_EXPIRED: la storia non e' piu' valida"
+        });
+        const creatorLink=await query(`
+          SELECT i.id::text FROM ct_invitations i
+          JOIN ct_stories s ON s.id=i.story_id
+          WHERE s.id=$1 AND i.author_id=s.creator_author_id
+            AND i.token_hash=$2 AND i.revoked_at IS NULL
+            AND i.expires_at>now()
+        `,[storyId,accessHash]);
+        if(!creatorLink.rows?.length) return res.status(403).json({
+          error:"CT_ARCHIVE_CREATOR_LINK_MISMATCH: usa il collegamento personale del creatore, non quello di un autore invitato"
+        });
+        return res.status(403).json({error:"CT_ARCHIVE_DENIED"});
+      }
       const parts=await query(`
         SELECT c.sequence_number::text,c.content,a.display_name
         FROM ct_contributions c

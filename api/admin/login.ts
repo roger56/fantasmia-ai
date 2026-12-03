@@ -63,6 +63,9 @@ import { Redis } from "@upstash/redis";
 type Role = "ADMIN" | "SUPERUSER" | "NSU";
 
 type ApiOk =
+  // Risposta esistente di nsu_authorize_writing: sola autorizzazione temporale.
+  // Correzione SOLO del tipo TypeScript (nessuna modifica al runtime).
+  | { success: true; write_authorized_until: string }
   | {
       success: true;
       token: string;

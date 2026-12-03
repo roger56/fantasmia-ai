@@ -4,7 +4,7 @@
  *
  * POST JSON, `action`:
  *  read    {story_id,access_token}
- *  invite  {story_id,access_token,display_name}    SOLO autore creatore
+ *  invite  {story_id,access_token,display_name}    QUALSIASI autore invitato
  *  start   {story_id,access_token}                 lock 15 minuti
  *  renew   {story_id,access_token,lease_token}     rinnovo esplicito, niente polling
  *  publish {story_id,access_token,lease_token,content}
@@ -141,14 +141,15 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
       const inviteId=crypto.randomUUID();
       const invitation=crypto.randomBytes(32).toString("base64url");
       const result=await query(`
-        WITH valid_creator AS (
+        WITH valid_inviter AS (
           SELECT s.id FROM ct_stories s
-          JOIN ct_invitations i ON i.story_id=s.id AND i.author_id=s.creator_author_id
+          JOIN ct_invitations i ON i.story_id=s.id AND i.author_id IS NOT NULL
+          JOIN ct_authors inviter ON inviter.id=i.author_id AND inviter.story_id=s.id
           WHERE s.id=$1 AND i.token_hash=$2 AND i.revoked_at IS NULL
           AND i.expires_at>now() AND s.status='open' AND s.expires_at>now()
         ), added_author AS (
           INSERT INTO ct_authors(id,story_id,display_name,is_creator)
-          SELECT $3::uuid,id,$4,false FROM valid_creator
+          SELECT $3::uuid,id,$4,false FROM valid_inviter
           RETURNING id,story_id
         ), added_invitation AS (
           INSERT INTO ct_invitations(id,story_id,author_id,token_hash,expires_at)
@@ -158,7 +159,7 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
         )
         SELECT author_id::text FROM added_invitation
       `,[storyId,accessHash,authorId,name,inviteId,hash(invitation)]);
-      if (!result.rows?.length) return res.status(403).json({error:"Creator authorization required"});
+      if (!result.rows?.length) return res.status(403).json({error:"Valid author invitation required"});
       return res.status(201).json({ok:true,story_id:storyId,author_id:authorId,
         display_name:name,invitation_token:invitation});
     }

@@ -95,11 +95,63 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
 
   try {
     const body = typeof req.body === "string" ? JSON.parse(req.body) : req.body;
-    if (!body || typeof body !== "object" || !uuidValid(body.story_id) || !tokenValid(body.access_token))
+    if (!body || typeof body !== "object")
+      return res.status(400).json({error:"Invalid request"});
+    const action = String(body.action || "");
+
+    // Recupero autorizzato del collegamento del creatore dopo chiusura:
+    // nessun token originario viene letto dal DB (contiene solo hash).
+    // Solo lo stesso NSU REMOTO con JWT firmato puo' elencare le PROPRIE
+    // storie concluse o invalidare il proprio vecchio link. Nessun polling.
+    if (action === "owner_list_completed" || action === "creator_link_reset") {
+      const owner=authenticatedNsu(req);
+      if(!owner || owner.accessType!=="remote")
+        return res.status(401).json({error:"NSU remote subscriber authentication required"});
+
+      if(action === "owner_list_completed") {
+        const results=await query(`
+          SELECT s.id::text,s.title
+          FROM ct_stories s
+          WHERE s.creator_identity_kind='NSU'
+            AND s.creator_su_name=$1 AND s.creator_nsu_id=$2
+            AND s.status='completed' AND s.expires_at>now()
+          ORDER BY s.completed_at DESC NULLS LAST,s.created_at DESC
+          LIMIT 20
+        `,[owner.suName,owner.nsuId]);
+        return res.status(200).json({ok:true,stories:(results.rows||[]).map(([id,title])=>({id,title}))});
+      }
+
+      if(!uuidValid(body.story_id))
+        return res.status(400).json({error:"Invalid story id"});
+      const resetToken=crypto.randomBytes(32).toString("base64url");
+      // UPDATE singolo e atomico: cambia esclusivamente il token del link
+      // creatore, lasciando intatti autori, contributi e inviti degli altri.
+      // Il link precedente del creatore non sara' piu' valido.
+      const result=await query(`
+        UPDATE ct_invitations i
+        SET token_hash=$4
+        FROM ct_stories s
+        WHERE s.id=$1 AND i.story_id=s.id
+          AND i.author_id=s.creator_author_id
+          AND s.creator_identity_kind='NSU'
+          AND s.creator_su_name=$2 AND s.creator_nsu_id=$3
+          AND s.status='completed' AND s.expires_at>now()
+          AND i.revoked_at IS NULL AND i.expires_at>now()
+        RETURNING s.id::text,s.title
+      `,[body.story_id,owner.suName,owner.nsuId,hash(resetToken)]);
+      if(!result.rows?.length)
+        return res.status(403).json({error:"No eligible completed story owned by this NSU, or creator invitation expired"});
+      res.setHeader("Pragma","no-cache");
+      return res.status(200).json({
+        ok:true,story_id:result.rows[0][0],title:result.rows[0][1],
+        creator_access_token:resetToken
+      });
+    }
+
+    if (!uuidValid(body.story_id) || !tokenValid(body.access_token))
       return res.status(400).json({error:"Invalid story or personal invitation"});
     const storyId: string = body.story_id;
     const accessHash = hash(body.access_token);
-    const action = String(body.action || "");
 
     if (action === "archive_export") {
       // Esportazione riservata al creatore iniziale:

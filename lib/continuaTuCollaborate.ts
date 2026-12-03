@@ -9,6 +9,7 @@
  *  renew   {story_id,access_token,lease_token}     rinnovo esplicito, niente polling
  *  publish {story_id,access_token,lease_token,content}
  *  finish  {story_id,access_token}                 SOLO creatore
+ *  archive_export {story_id,access_token} + JWT NSU   SOLO creatore autentico
  *
  * L'invito personale è una capability: un URL pubblico NON deve includere
  * credenziali SU. Le stringhe segrete sono memorizzate solo sotto SHA-256.
@@ -17,6 +18,7 @@
  */
 import type { NextApiRequest, NextApiResponse } from "next";
 import crypto from "node:crypto";
+import { authenticatedNsu } from "./continuaTuIdentity.js";
 
 type Query = { query: string; params: string[] };
 type Result = { rows?: (string | null)[][] };
@@ -41,7 +43,7 @@ function uuidValid(s: unknown): s is string {
 function cors(req: NextApiRequest, res: NextApiResponse): boolean {
   const origin = String(req.headers.origin ?? "");
   res.setHeader("Access-Control-Allow-Methods","POST,OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers","Content-Type");
+  res.setHeader("Access-Control-Allow-Headers","Content-Type,Authorization");
   res.setHeader("Vary","Origin");
   if (!origin) return true;
   if (!ALLOWED_ORIGINS.some((rule) => typeof rule === "string" ? origin === rule : rule.test(origin))) return false;
@@ -99,6 +101,47 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
     const storyId: string = body.story_id;
     const accessHash = hash(body.access_token);
     const action = String(body.action || "");
+
+    if (action === "archive_export") {
+      // Esportazione riservata al creatore iniziale:
+      // servono ENTRAMBI il token personale del creatore e il JWT NSU
+      // con la stessa identità SU/NSU memorizzata al momento della creazione.
+      // La sola conoscenza del link NON dà accesso all'AM di altri utenti.
+      // Non cancella mai la storia online; una conferma locale verrà aggiunta
+      // solo dopo la verifica della scrittura IndexedDB.
+      const owner=authenticatedNsu(req);
+      if(!owner) return res.status(401).json({error:"Authenticated NSU session required"});
+      const owned=await query(`
+        SELECT s.id::text,s.title,s.status
+        FROM ct_stories s
+        JOIN ct_invitations i ON i.story_id=s.id AND i.author_id=s.creator_author_id
+        WHERE s.id=$1 AND s.creator_identity_kind='NSU'
+        AND s.creator_su_name=$3 AND s.creator_nsu_id=$4
+        AND s.status='completed'
+        AND i.token_hash=$2 AND i.revoked_at IS NULL
+        AND i.expires_at>now() AND s.expires_at>now()
+      `,[storyId,accessHash,owner.suName,owner.nsuId]);
+      if(!owned.rows?.length) return res.status(403).json({
+        error:"Only the authenticated original NSU creator can export a completed story"
+      });
+      const parts=await query(`
+        SELECT c.sequence_number::text,c.content,a.display_name
+        FROM ct_contributions c
+        JOIN ct_authors a ON a.id=c.author_id AND a.story_id=c.story_id
+        WHERE c.story_id=$1 ORDER BY c.sequence_number
+      `,[storyId]);
+      const normalized=(parts.rows||[]).map(([ordinal,content,author])=>({
+        sequence_number:Number(ordinal),content:content||"",author:author||"",
+      }));
+      return res.status(200).json({
+        ok:true,story_id:storyId,title:owned.rows[0][1],
+        status:"completed",contribution_count:normalized.length,
+        text:normalized.map(c=>c.content).join(" "),
+        contributions:normalized,
+        owner_nsu_id:owner.nsuId,
+        owner_su_name:owner.suName,
+      });
+    }
 
     if (action === "read") {
       // Riconcilia anche storie di test già giunte a 30 contributi prima

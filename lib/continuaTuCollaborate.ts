@@ -427,7 +427,7 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
       const content=typeof body.content==="string" ? body.content.trim():"";
       if (!content || content.length>10000) return res.status(400).json({error:"Invalid contribution"});
       // La verifica e' anche lato server, non aggirabile dal browser.
-      const [rules]=await query(`
+      const rules=await query(`
         SELECT s.min_lines::text FROM ct_stories s
         JOIN ct_invitations i ON i.story_id=s.id
         WHERE s.id=$1 AND i.token_hash=$2 AND i.revoked_at IS NULL

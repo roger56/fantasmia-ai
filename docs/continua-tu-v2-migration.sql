@@ -37,23 +37,32 @@ BEGIN
 END $$;
 
 ALTER TABLE public.ct_stories
+  DROP CONSTRAINT IF EXISTS ct_stories_step_hours_v2_check,
+  DROP CONSTRAINT IF EXISTS ct_stories_min_lines_v2_check;
+ALTER TABLE public.ct_stories
   ADD CONSTRAINT ct_stories_step_hours_v2_check
   CHECK (step_hours IS NULL OR step_hours IN (2,5,24,48)),
   ADD CONSTRAINT ct_stories_min_lines_v2_check
   CHECK (min_lines IS NULL OR min_lines BETWEEN 1 AND 20);
 
--- Nota: verificare/chiudere eventuali più storie legacy 'open' dello stesso NSU
--- PRIMA di creare l'indice unico. Non eliminarle automaticamente.
--- CREATE UNIQUE INDEX ... si esegue in uno STEP separato dopo la verifica.
+-- Precondizione: rifiuta l'intera migrazione se esistono duplicati legacy;
+-- nessuna storia viene modificata, eliminata o chiusa arbitrariamente.
+DO $
+BEGIN
+ IF EXISTS (
+  SELECT 1 FROM public.ct_stories
+  WHERE creator_identity_kind='NSU' AND status='open'
+  GROUP BY creator_su_name,creator_nsu_id HAVING COUNT(*)>1
+ ) THEN
+  RAISE EXCEPTION 'CT_V2_DUPLICATE_ACTIVE_NSU: verificare le storie legacy prima della migrazione';
+ END IF;
+END $;
+
+CREATE UNIQUE INDEX IF NOT EXISTS ct_one_open_nsu_v2
+  ON public.ct_stories(creator_su_name,creator_nsu_id)
+  WHERE creator_identity_kind='NSU' AND status='open';
 COMMIT;
 
-SELECT id::text,title,creator_su_name,creator_nsu_id,status
-FROM public.ct_stories
-WHERE creator_identity_kind='NSU' AND status='open'
-ORDER BY creator_su_name,creator_nsu_id,created_at;
-
--- SOLO DOPO aver verificato l'assenza di doppioni per ciascun NSU
--- (da usare come seconda istruzione, fuori dalla transazione sopra):
--- CREATE UNIQUE INDEX IF NOT EXISTS ct_one_open_nsu_v2
---   ON public.ct_stories(creator_su_name,creator_nsu_id)
---   WHERE creator_identity_kind='NSU' AND status='open';
+SELECT column_name,data_type FROM information_schema.columns
+WHERE table_schema='public' AND table_name='ct_stories'
+ AND column_name IN ('step_hours','min_lines','turn_deadline_at','interrupted_at','interrupted_reason');

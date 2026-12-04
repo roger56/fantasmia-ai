@@ -114,7 +114,7 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
           FROM ct_stories s
           WHERE s.creator_identity_kind='NSU'
             AND s.creator_su_name=$1 AND s.creator_nsu_id=$2
-            AND s.status='completed' AND s.expires_at>now()
+            AND s.status IN ('completed','interrupted') AND s.expires_at>now()
           ORDER BY s.completed_at DESC NULLS LAST,s.created_at DESC
           LIMIT 20
         `,[owner.suName,owner.nsuId]);
@@ -135,7 +135,7 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
           AND i.author_id=s.creator_author_id
           AND s.creator_identity_kind='NSU'
           AND s.creator_su_name=$2 AND s.creator_nsu_id=$3
-          AND s.status='completed' AND s.expires_at>now()
+          AND s.status IN ('completed','interrupted') AND s.expires_at>now()
           AND i.revoked_at IS NULL AND i.expires_at>now()
         RETURNING s.id::text,s.title
       `,[body.story_id,owner.suName,owner.nsuId,hash(resetToken)]);
@@ -153,6 +153,16 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
     const storyId: string = body.story_id;
     const accessHash = hash(body.access_token);
 
+    // Nessun polling: scadenza riconciliata solo alla prossima richiesta
+    // esplicita, anche se il destinatario non ha mai aperto il link.
+    // La storia viene mantenuta su Neon nello stato 'interrupted'.
+    await query(`
+      UPDATE ct_stories SET status='interrupted',
+          interrupted_at=now(),interrupted_reason='author_timeout',updated_at=now()
+      WHERE id=$1 AND status='open' AND turn_deadline_at IS NOT NULL
+        AND turn_deadline_at<=now()
+    `,[storyId]);
+
     if (action === "archive_export") {
       // Esportazione riservata al creatore iniziale:
       // servono ENTRAMBI il token personale del creatore e il JWT NSU
@@ -168,7 +178,7 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
         JOIN ct_invitations i ON i.story_id=s.id AND i.author_id=s.creator_author_id
         WHERE s.id=$1 AND s.creator_identity_kind='NSU'
         AND s.creator_su_name=$3 AND s.creator_nsu_id=$4
-        AND s.status='completed'
+        AND s.status IN ('completed','interrupted')
         AND i.token_hash=$2 AND i.revoked_at IS NULL
         AND i.expires_at>now() AND s.expires_at>now()
       `,[storyId,accessHash,owner.suName,owner.nsuId]);
@@ -187,8 +197,8 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
         if(!ownership.rows?.length) return res.status(403).json({
           error:"CT_ARCHIVE_OWNER_MISMATCH: questa storia non appartiene all'NSU server attualmente autenticato"
         });
-        if(ownership.rows[0][0]!=="completed") return res.status(409).json({
-          error:"CT_ARCHIVE_NOT_COMPLETED: la storia non risulta conclusa"
+        if(!["completed","interrupted"].includes(ownership.rows[0][0]||"")) return res.status(409).json({
+          error:"CT_ARCHIVE_NOT_COMPLETED: la storia e' ancora aperta"
         });
         if(ownership.rows[0][1]!=="true") return res.status(403).json({
           error:"CT_ARCHIVE_STORY_EXPIRED: la storia non e' piu' valida"
@@ -216,7 +226,7 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
       }));
       return res.status(200).json({
         ok:true,story_id:storyId,title:owned.rows[0][1],
-        status:"completed",contribution_count:normalized.length,
+        status:owned.rows[0][2],contribution_count:normalized.length,
         text:normalized.map(c=>c.content).join(" "),
         contributions:normalized,
         owner_nsu_id:owner.nsuId,
@@ -245,7 +255,8 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
         SELECT s.title,s.status,s.expires_at::text,a.display_name AS viewer_name,
                a.id::text AS viewer_id,s.creator_author_id::text AS creator_id,
                (SELECT COUNT(*) FROM ct_authors aa WHERE aa.story_id=s.id)::text,
-               s.max_contributions::text
+               s.max_contributions::text,s.step_hours::text,s.min_lines::text,
+               s.turn_deadline_at::text,s.interrupted_reason
         FROM ct_invitations i
         JOIN ct_authors a ON a.id=i.author_id AND a.story_id=i.story_id
         JOIN ct_stories s ON s.id=i.story_id
@@ -253,7 +264,7 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
         AND s.expires_at > now()
       `,[storyId,accessHash]);
       if (!result.rows?.length) return res.status(403).json({error:"Personal invitation invalid or expired"});
-      const [title,status,expiresAt,viewerName,viewerId,creatorId,authorCount,maxContributions] = result.rows[0];
+      const [title,status,expiresAt,viewerName,viewerId,creatorId,authorCount,maxContributions,stepHours,minLines,turnDeadline,interruptedReason] = result.rows[0];
       const rows = await query(`
         SELECT c.sequence_number::text,c.content,a.display_name,
                c.created_at::text,a.id::text
@@ -270,7 +281,11 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
       return res.status(200).json({
         ok:true,story_id:storyId,title,status,expires_at:expiresAt,viewer_name:viewerName,
         contributions_max:Number(maxContributions),
-        authors_max:MAX_AUTHORS_TEST,
+        authors_max:Math.min(Number(maxContributions),MAX_AUTHORS_TEST),
+        step_hours:stepHours?Number(stepHours):null,
+        min_lines:minLines?Number(minLines):null,
+        turn_deadline_at:turnDeadline,
+        interrupted_reason:interruptedReason,
         authors_count:Number(authorCount),
         contributions_count:(rows.rows||[]).length,
         is_creator:viewerId===creatorId,
@@ -292,13 +307,30 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
       const invitation=crypto.randomBytes(32).toString("base64url");
       const result=await query(`
         WITH valid_inviter AS (
-          SELECT s.id FROM ct_stories s
-          JOIN ct_invitations i ON i.story_id=s.id AND i.author_id IS NOT NULL
-          JOIN ct_authors inviter ON inviter.id=i.author_id AND inviter.story_id=s.id
-          WHERE s.id=$1 AND i.token_hash=$2 AND i.revoked_at IS NULL
-          AND i.expires_at>now() AND s.status='open' AND s.expires_at>now()
-          AND (SELECT COUNT(*) FROM ct_contributions c WHERE c.story_id=s.id) < s.max_contributions
-          AND (SELECT COUNT(*) FROM ct_authors aa WHERE aa.story_id=s.id) < 10
+          UPDATE ct_stories s
+          SET turn_deadline_at=CASE
+                WHEN s.step_hours IS NULL THEN NULL
+                ELSE now()+make_interval(hours=>s.step_hours) END,
+              updated_at=now()
+          WHERE s.id=$1 AND s.status='open' AND s.expires_at>now()
+            AND EXISTS (
+              SELECT 1 FROM ct_invitations i
+              JOIN ct_authors inviter ON inviter.id=i.author_id AND inviter.story_id=s.id
+              WHERE i.story_id=s.id AND i.token_hash=$2 AND i.revoked_at IS NULL
+                AND i.expires_at>now()
+                AND (s.step_hours IS NULL OR inviter.id=(
+                  SELECT c.author_id FROM ct_contributions c
+                  WHERE c.story_id=s.id ORDER BY c.sequence_number DESC LIMIT 1
+                ))
+            )
+            AND (SELECT COUNT(*) FROM ct_contributions c WHERE c.story_id=s.id) < s.max_contributions
+            AND (SELECT COUNT(*) FROM ct_authors aa WHERE aa.story_id=s.id) < LEAST(10,s.max_contributions)
+            AND (s.step_hours IS NULL OR (
+              s.turn_deadline_at IS NULL
+              AND (SELECT COUNT(*) FROM ct_authors aa WHERE aa.story_id=s.id)=
+                  (SELECT COUNT(*) FROM ct_contributions cc WHERE cc.story_id=s.id)
+            ))
+          RETURNING s.id,s.expires_at
         ), added_author AS (
           INSERT INTO ct_authors(id,story_id,display_name,is_creator)
           SELECT $3::uuid,id,$4,false FROM valid_inviter
@@ -311,7 +343,7 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
         )
         SELECT author_id::text FROM added_invitation
       `,[storyId,accessHash,authorId,name,inviteId,hash(invitation)]);
-      if (!result.rows?.length) return res.status(409).json({error:"Invitation unavailable: story closed, maximum contributions or 10 authors reached, or invalid personal link"});
+      if (!result.rows?.length) return res.status(409).json({error:"Invito non disponibile: nella V2 puo' invitare soltanto l'ultimo autore che ha scritto, uno alla volta; verificare anche la scadenza e il numero di step"});
       return res.status(201).json({ok:true,story_id:storyId,author_id:authorId,
         display_name:name,invitation_token:invitation});
     }
@@ -326,6 +358,8 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
         JOIN ct_authors a ON a.id=i.author_id AND a.story_id=s.id
         WHERE ${accessFilter}
           AND s.status='open' AND s.expires_at>now()
+          AND (s.step_hours IS NULL OR (s.turn_deadline_at>now()
+            AND a.id=(SELECT aa.id FROM ct_authors aa WHERE aa.story_id=s.id ORDER BY aa.created_at DESC LIMIT 1)))
           AND (SELECT COUNT(*) FROM ct_contributions c WHERE c.story_id=s.id) < s.max_contributions
           AND a.id IS DISTINCT FROM (
             SELECT c.author_id FROM ct_contributions c WHERE c.story_id=s.id
@@ -353,6 +387,7 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
         WHERE l.story_id=$1 AND s.id=l.story_id AND i.story_id=l.story_id
         AND i.author_id=l.author_id AND i.token_hash=$2 AND i.revoked_at IS NULL
         AND i.expires_at>now() AND s.status='open' AND s.expires_at>now()
+        AND (s.step_hours IS NULL OR s.turn_deadline_at>now())
         AND l.lock_token_hash=$3 AND l.expires_at>now()
         RETURNING l.expires_at::text
       `,[storyId,accessHash,hash(body.lease_token)]);
@@ -364,6 +399,18 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
       if (!tokenValid(body.lease_token)) return res.status(400).json({error:"Invalid lease"});
       const content=typeof body.content==="string" ? body.content.trim():"";
       if (!content || content.length>10000) return res.status(400).json({error:"Invalid contribution"});
+      // La verifica e' anche lato server, non aggirabile dal browser.
+      const [rules]=await query(`
+        SELECT s.min_lines::text FROM ct_stories s
+        JOIN ct_invitations i ON i.story_id=s.id
+        WHERE s.id=$1 AND i.token_hash=$2 AND i.revoked_at IS NULL
+      `,[storyId,accessHash]);
+      if(!rules.rows?.length) return res.status(403).json({error:"Personal invitation invalid"});
+      const minLines=Number(rules.rows[0][0]||1);
+      const effectiveLines=content.split(/\\r?\\n/).filter(line=>line.trim()).length;
+      if(effectiveLines<minLines) return res.status(400).json({
+        error:"Scrivi almeno "+minLines+" righe non vuote prima di pubblicare (attuali: "+effectiveLines+")"
+      });
       // DELETE ... RETURNING serializza il possesso del lock. Se una verifica
       // fallisce, non compare alcun contributo; il client conserva il testo.
       const result=await query(`
@@ -375,6 +422,7 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
           AND i.revoked_at IS NULL AND i.expires_at>now()
           AND l.lock_token_hash=$3 AND l.expires_at>now()
           AND s.status='open' AND s.expires_at>now()
+          AND (s.step_hours IS NULL OR s.turn_deadline_at>now())
           RETURNING l.story_id,l.author_id
         ), inserted AS (
           INSERT INTO ct_contributions(id,story_id,author_id,sequence_number,content)
@@ -389,11 +437,15 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
           )
           ON CONFLICT (story_id,sequence_number) DO NOTHING
           RETURNING sequence_number,story_id
-        ), completed AS (
+        ), advanced AS (
           UPDATE ct_stories s
-          SET status='completed',completed_at=now(),updated_at=now()
+          SET status=CASE WHEN i.sequence_number>=s.max_contributions
+                          THEN 'completed' ELSE 'open' END,
+              completed_at=CASE WHEN i.sequence_number>=s.max_contributions
+                                THEN now() ELSE s.completed_at END,
+              turn_deadline_at=NULL,updated_at=now()
           FROM inserted i
-          WHERE s.id=i.story_id AND i.sequence_number>=s.max_contributions AND s.status='open'
+          WHERE s.id=i.story_id AND s.status='open'
           RETURNING s.id
         ) SELECT sequence_number::text FROM inserted
       `,[storyId,accessHash,hash(body.lease_token),crypto.randomUUID(),content]);

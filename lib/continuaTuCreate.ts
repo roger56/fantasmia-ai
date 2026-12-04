@@ -149,7 +149,7 @@ export default async function continuaTuCreateHandler(req: NextApiRequest, res: 
       return res.status(400).json({error:"Ore per autore: 2, 5, 24 o 48"});
     if (!Number.isInteger(minLines) || minLines < 1 || minLines > 20)
       return res.status(400).json({error:"Righe minime: da 1 a 20"});
-    if(content.split(/\\r?\\n/).filter((line:string)=>line.trim()).length<minLines)
+    if(content.split(/\r?\n/).filter((line:string)=>line.trim()).length<minLines)
       return res.status(400).json({error:"Il primo contributo non raggiunge il numero di righe minimo"});
     if (!title || title.length > 150 || !content || content.length > 10000 ||
         !displayName || displayName.length > 100)

@@ -103,11 +103,34 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
     // nessun token originario viene letto dal DB (contiene solo hash).
     // Solo lo stesso NSU REMOTO con JWT firmato puo' elencare le PROPRIE
     // storie concluse o invalidare il proprio vecchio link. Nessun polling.
-    if (action === "owner_list_completed" || action === "creator_link_reset") {
+    if (["owner_list_completed","creator_link_reset","owner_status"].includes(action)) {
       const owner=authenticatedNsu(req);
       if(!owner || owner.accessType!=="remote")
         return res.status(401).json({error:"NSU remote subscriber authentication required"});
 
+      if(action === "owner_status") {
+        // Verifica all'accesso oppure su richiesta esplicita: NO polling.
+        // L'invito scaduto interrompe la collaborazione anche se il
+        // destinatario non ha mai aperto il collegamento.
+        await query(`
+          UPDATE ct_stories SET status='interrupted',
+            interrupted_at=now(),interrupted_reason='author_timeout',updated_at=now()
+          WHERE creator_identity_kind='NSU' AND creator_su_name=$1
+            AND creator_nsu_id=$2 AND status='open'
+            AND turn_deadline_at IS NOT NULL AND turn_deadline_at<=now()
+        `,[owner.suName,owner.nsuId]);
+        const statuses=await query(`
+          SELECT s.id::text,s.title,s.status,s.interrupted_reason
+          FROM ct_stories s
+          WHERE s.creator_identity_kind='NSU'
+            AND s.creator_su_name=$1 AND s.creator_nsu_id=$2
+            AND s.expires_at>now()
+          ORDER BY s.created_at DESC LIMIT 20
+        `,[owner.suName,owner.nsuId]);
+        return res.status(200).json({ok:true,stories:(statuses.rows||[]).map(([id,title,status,reason])=>({
+          id,title,status,interrupted_reason:reason
+        }))});
+      }
       if(action === "owner_list_completed") {
         const results=await query(`
           SELECT s.id::text,s.title

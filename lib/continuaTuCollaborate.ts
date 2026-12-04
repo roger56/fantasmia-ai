@@ -359,7 +359,9 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
         WHERE ${accessFilter}
           AND s.status='open' AND s.expires_at>now()
           AND (s.step_hours IS NULL OR (s.turn_deadline_at>now()
-            AND a.id=(SELECT aa.id FROM ct_authors aa WHERE aa.story_id=s.id ORDER BY aa.created_at DESC LIMIT 1)))
+            AND NOT EXISTS (SELECT 1 FROM ct_contributions cc WHERE cc.story_id=s.id AND cc.author_id=a.id)
+            AND (SELECT COUNT(*) FROM ct_authors aa WHERE aa.story_id=s.id)=
+                (SELECT COUNT(*) FROM ct_contributions cc WHERE cc.story_id=s.id)+1))
           AND (SELECT COUNT(*) FROM ct_contributions c WHERE c.story_id=s.id) < s.max_contributions
           AND a.id IS DISTINCT FROM (
             SELECT c.author_id FROM ct_contributions c WHERE c.story_id=s.id

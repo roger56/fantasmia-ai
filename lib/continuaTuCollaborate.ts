@@ -117,7 +117,8 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
             interrupted_at=now(),interrupted_reason='author_timeout',updated_at=now()
           WHERE creator_identity_kind='NSU' AND creator_su_name=$1
             AND creator_nsu_id=$2 AND status='open'
-            AND turn_deadline_at IS NOT NULL AND turn_deadline_at<=now()
+            AND (expires_at<=now() OR
+                 (turn_deadline_at IS NOT NULL AND turn_deadline_at<=now()))
         `,[owner.suName,owner.nsuId]);
         const statuses=await query(`
           SELECT s.id::text,s.title,s.status,s.interrupted_reason
@@ -182,8 +183,9 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
     await query(`
       UPDATE ct_stories SET status='interrupted',
           interrupted_at=now(),interrupted_reason='author_timeout',updated_at=now()
-      WHERE id=$1 AND status='open' AND turn_deadline_at IS NOT NULL
-        AND turn_deadline_at<=now()
+      WHERE id=$1 AND status='open'
+        AND (expires_at<=now() OR
+             (turn_deadline_at IS NOT NULL AND turn_deadline_at<=now()))
     `,[storyId]);
 
     if (action === "archive_export") {

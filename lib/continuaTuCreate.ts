@@ -101,7 +101,8 @@ export default async function continuaTuCreateHandler(req: NextApiRequest, res: 
         "SELECT COUNT(*)::text FROM information_schema.columns WHERE table_schema='public' AND table_name='ct_stories' AND column_name IN ('step_hours','min_lines','turn_deadline_at','interrupted_at','interrupted_reason')",
         params:[]
       }]);
-      const v2Ready=v2Check.rows?.[0]?.[0]==="5";
+      const [v2Index] = await neonQueries([{query:"SELECT (to_regclass('public.ct_one_open_nsu_v2') IS NOT NULL)::text",params:[]}]);
+      const v2Ready=v2Check.rows?.[0]?.[0]==="5" && v2Index.rows?.[0]?.[0]==="true";
       const ready = schemaReady && limitColumnReady && v2Ready;
       return res.status(ready ? 200 : 503)
         .json({ ok: ready, mode: "preview", schema_ready: schemaReady,
@@ -129,8 +130,12 @@ export default async function continuaTuCreateHandler(req: NextApiRequest, res: 
       query:"SELECT COUNT(*)::text FROM information_schema.columns WHERE table_schema='public' AND table_name='ct_stories' AND column_name IN ('step_hours','min_lines','turn_deadline_at','interrupted_at','interrupted_reason')",
       params:[]
     }]);
-    if(v2Columns.rows?.[0]?.[0]!=="5")
-      return res.status(503).json({error:"Schema V2 non installato: eseguire docs/continua-tu-v2-migration.sql su Neon TEST"});
+    const [v2Index] = await neonQueries([{
+      query:"SELECT (to_regclass('public.ct_one_open_nsu_v2') IS NOT NULL)::text",
+      params:[]
+    }]);
+    if(v2Columns.rows?.[0]?.[0]!=="5" || v2Index.rows?.[0]?.[0]!=="true")
+      return res.status(503).json({error:"Schema V2 incompleto: eseguire docs/continua-tu-v2-migration.sql su Neon TEST (incluso indice unico)"});
 
     const body = typeof req.body === "string" ? JSON.parse(req.body) : req.body;
     if (!body || typeof body !== "object")

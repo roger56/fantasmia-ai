@@ -482,6 +482,7 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
       const result=await query(`
         UPDATE ct_stories s SET status='completed',completed_at=now(),updated_at=now()
         WHERE s.id=$1 AND s.status='open' AND s.expires_at>now()
+        AND s.step_hours IS NULL -- V2: step prefissati, nessuna chiusura anticipata
         AND EXISTS (
           SELECT 1 FROM ct_invitations i
           WHERE i.story_id=s.id AND i.author_id=s.creator_author_id

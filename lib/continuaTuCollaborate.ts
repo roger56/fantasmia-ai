@@ -55,7 +55,15 @@ function cors(req: NextApiRequest, res: NextApiResponse): boolean {
  * Ogni operazione di lettura/scrittura è una SINGOLA istruzione SQL atomica,
  * anche con CTE. Non sono mai interpolate stringhe ricevute dal client.
  */
-async function query(sql: string, params: string[]): Promise<Result> {
+class CtQueryFailure extends Error {
+  constructor(readonly diagnosticCode: string, readonly operation: string) {
+    super(diagnosticCode);
+    this.name = "CtQueryFailure";
+  }
+}
+
+/** Il codice SQLSTATE identifica l'errore senza esporre SQL, parametri o dettagli. */
+async function query(sql: string, params: string[], operation = "query"): Promise<Result> {
   const connectionString = process.env.CONTINUA_TU_TEST_DATABASE_URL;
   if (!connectionString) throw Error("CT_DB_NOT_CONFIGURED");
   const parsed = new URL(connectionString);
@@ -74,7 +82,17 @@ async function query(sql: string, params: string[]): Promise<Result> {
     body:JSON.stringify({query:sql,params}),
     signal:AbortSignal.timeout(10000),
   });
-  if (!response.ok) throw Error("CT_QUERY_FAILED_" + response.status);
+  if (!response.ok) {
+    // Il messaggio/DETAIL del database può contenere dati o credenziali:
+    // viene scartato. Esporre soltanto HTTP e SQLSTATE strutturato.
+    const failure: unknown = await response.json().catch(() => null);
+    const sqlstate = failure && typeof failure === "object" &&
+      "code" in failure && typeof failure.code === "string" &&
+      /^[0-9A-Z]{5}$/.test(failure.code) ? failure.code : "UNKNOWN";
+    throw new CtQueryFailure(
+      "CT_DB_HTTP_" + response.status + "_SQLSTATE_" + sqlstate, operation
+    );
+  }
   const result = await response.json() as Result;
   if (!Array.isArray(result.rows)) throw Error("CT_RESPONSE_INVALID");
   return result;
@@ -93,11 +111,17 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
   if (req.method !== "POST") return res.status(405).json({error:"Method not allowed"});
   res.setHeader("Cache-Control","no-store");
 
+  let requestAction = "parse";
   try {
     const body = typeof req.body === "string" ? JSON.parse(req.body) : req.body;
     if (!body || typeof body !== "object")
       return res.status(400).json({error:"Invalid request"});
     const action = String(body.action || "");
+    // Non registrare mai un valore arbitrario inviato dal client.
+    requestAction = [
+      "owner_list_completed", "creator_link_reset", "owner_status",
+      "archive_export", "read", "invite", "start", "renew", "publish", "finish"
+    ].includes(action) ? action : "unknown";
 
     // Recupero autorizzato del collegamento del creatore dopo chiusura:
     // nessun token originario viene letto dal DB (contiene solo hash).
@@ -186,7 +210,7 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
       WHERE id=$1 AND status='open'
         AND (expires_at<=now() OR
              (turn_deadline_at IS NOT NULL AND turn_deadline_at<=now()))
-    `,[storyId]);
+    `,[storyId],"reconcile_expiry");
 
     if (action === "archive_export") {
       // Esportazione riservata al creatore iniziale:
@@ -431,7 +455,7 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
         SELECT s.min_lines::text FROM ct_stories s
         JOIN ct_invitations i ON i.story_id=s.id
         WHERE s.id=$1 AND i.token_hash=$2 AND i.revoked_at IS NULL
-      `,[storyId,accessHash]);
+      `,[storyId,accessHash],"publish_rules");
       if(!rules.rows?.length) return res.status(403).json({error:"Personal invitation invalid"});
       const minLines=Number(rules.rows[0][0]||1);
       const effectiveLines=content.split(/\r?\n/).filter(line=>line.trim()).length;
@@ -475,7 +499,7 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
           WHERE s.id=i.story_id AND s.status='open'
           RETURNING s.id
         ) SELECT sequence_number::text FROM inserted
-      `,[storyId,accessHash,hash(body.lease_token),crypto.randomUUID(),content]);
+      `,[storyId,accessHash,hash(body.lease_token),crypto.randomUUID(),content],"publish_contribution");
       if (!result.rows?.length) return res.status(409).json({error:"Lease invalid, contribution already published or maximum contributions reached"});
       return res.status(201).json({ok:true,sequence_number:Number(result.rows[0][0])});
     }
@@ -501,8 +525,20 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
     }
 
     return res.status(400).json({error:"Unknown action"});
-  } catch {
-    // Nessuna credenziale, testo o SQL negli errori pubblici.
-    return res.status(500).json({error:"Continua Tu test failed"});
+  } catch (error) {
+    // Solo codici controllati: mai error.message del provider, stack,
+    // parametri, token, connection string o testo della storia.
+    const knownCodes = ["CT_DB_NOT_CONFIGURED", "CT_DB_INVALID_HOST", "CT_RESPONSE_INVALID"];
+    const code = error instanceof CtQueryFailure ? error.diagnosticCode :
+      error instanceof Error && knownCodes.includes(error.message) ? error.message :
+      error instanceof Error && ["TimeoutError", "AbortError"].includes(error.name) ?
+        "CT_DB_TIMEOUT" : "CT_INTERNAL_ERROR";
+    const operation = error instanceof CtQueryFailure ? error.operation : "request";
+    const diagnosticId = crypto.randomUUID();
+    console.error("[ContinuaTu]", {diagnosticId, action:requestAction, operation, code});
+    return res.status(500).json({
+      error:"Continua Tu test failed [" + operation + ": " + code + "]",
+      diagnostic_id:diagnosticId
+    });
   }
 }

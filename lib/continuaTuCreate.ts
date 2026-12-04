@@ -168,7 +168,8 @@ export default async function continuaTuCreateHandler(req: NextApiRequest, res: 
       query:`UPDATE ct_stories SET status='interrupted',
         interrupted_at=now(),interrupted_reason='author_timeout',updated_at=now()
         WHERE creator_identity_kind='NSU' AND creator_su_name=$1 AND creator_nsu_id=$2
-          AND status='open' AND turn_deadline_at IS NOT NULL AND turn_deadline_at<=now()`,
+          AND status='open' AND (expires_at<=now() OR
+            (turn_deadline_at IS NOT NULL AND turn_deadline_at<=now()))`,
       params:[nsu.suName,nsu.nsuId]
     }]);
 

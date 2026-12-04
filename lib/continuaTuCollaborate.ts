@@ -432,7 +432,7 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
       `,[storyId,accessHash]);
       if(!rules.rows?.length) return res.status(403).json({error:"Personal invitation invalid"});
       const minLines=Number(rules.rows[0][0]||1);
-      const effectiveLines=content.split(/\\r?\\n/).filter(line=>line.trim()).length;
+      const effectiveLines=content.split(/\r?\n/).filter(line=>line.trim()).length;
       if(effectiveLines<minLines) return res.status(400).json({
         error:"Scrivi almeno "+minLines+" righe non vuote prima di pubblicare (attuali: "+effectiveLines+")"
       });

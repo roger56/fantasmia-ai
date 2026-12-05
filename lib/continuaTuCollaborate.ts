@@ -103,6 +103,18 @@ const accessFilter = `
   AND i.expires_at > now() AND i.author_id IS NOT NULL
 `;
 
+/** Registrazione facoltativa riservata a chi ha un invito personale non creatore. */
+export async function isContinuaTuInvitedGuest(storyId:string,token:string):Promise<boolean>{
+  if(!uuidValid(storyId)||!tokenValid(token))return false;
+  const result=await query(`
+    SELECT 1 FROM ct_invitations i JOIN ct_stories s ON s.id=i.story_id
+    WHERE i.story_id=$1 AND i.token_hash=$2 AND i.revoked_at IS NULL
+      AND i.expires_at>now() AND s.expires_at>now()
+      AND i.author_id IS NOT NULL AND i.author_id<>s.creator_author_id
+  `,[storyId,hash(token)]);
+  return Boolean(result.rows?.length);
+}
+
 /** Non espone mai il token degli altri autori. */
 export default async function continuaTuCollaborate(req:NextApiRequest,res:NextApiResponse) {
   if (process.env.VERCEL_ENV !== "preview") return res.status(404).json({error:"Not found"});
@@ -119,7 +131,7 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
     const action = String(body.action || "");
     // Non registrare mai un valore arbitrario inviato dal client.
     requestAction = [
-      "owner_list_completed", "creator_link_reset", "owner_status",
+      "owner_list_completed", "creator_link_reset", "owner_status", "owner_open", "owner_export",
       "archive_export", "read", "invite", "start", "renew", "publish", "finish"
     ].includes(action) ? action : "unknown";
 
@@ -127,7 +139,7 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
     // nessun token originario viene letto dal DB (contiene solo hash).
     // Solo lo stesso NSU REMOTO con JWT firmato puo' elencare le PROPRIE
     // storie concluse o invalidare il proprio vecchio link. Nessun polling.
-    if (["owner_list_completed","creator_link_reset","owner_status"].includes(action)) {
+    if (["owner_list_completed","creator_link_reset","owner_status","owner_open","owner_export"].includes(action)) {
       const owner=authenticatedNsu(req);
       if(!owner || owner.accessType!=="remote")
         return res.status(401).json({error:"NSU remote subscriber authentication required"});
@@ -145,15 +157,17 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
                  (turn_deadline_at IS NOT NULL AND turn_deadline_at<=now()))
         `,[owner.suName,owner.nsuId]);
         const statuses=await query(`
-          SELECT s.id::text,s.title,s.status,s.interrupted_reason
+          SELECT s.id::text,s.title,s.status,s.interrupted_reason,
+            (SELECT COUNT(*) FROM ct_contributions c WHERE c.story_id=s.id)::text,
+            s.max_contributions::text
           FROM ct_stories s
           WHERE s.creator_identity_kind='NSU'
             AND s.creator_su_name=$1 AND s.creator_nsu_id=$2
             AND s.expires_at>now()
           ORDER BY s.created_at DESC LIMIT 20
         `,[owner.suName,owner.nsuId]);
-        return res.status(200).json({ok:true,stories:(statuses.rows||[]).map(([id,title,status,reason])=>({
-          id,title,status,interrupted_reason:reason
+        return res.status(200).json({ok:true,stories:(statuses.rows||[]).map(([id,title,status,reason,count,maximum])=>({
+          id,title,status,interrupted_reason:reason,contribution_count:Number(count),max_contributions:Number(maximum)
         }))});
       }
       if(action === "owner_list_completed") {
@@ -171,6 +185,27 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
 
       if(!uuidValid(body.story_id))
         return res.status(400).json({error:"Invalid story id"});
+
+      if(action === "owner_export"){
+        // Il JWT firmato identifica già il proprietario: nessun copia/incolla
+        // della capability necessario. Gli invitati privi di JWT non entrano qui.
+        const owned=await query(`
+          SELECT s.id::text,s.title,s.status FROM ct_stories s
+          WHERE s.id=$1 AND s.creator_identity_kind='NSU'
+            AND s.creator_su_name=$2 AND s.creator_nsu_id=$3
+            AND s.status IN ('completed','interrupted') AND s.expires_at>now()
+        `,[body.story_id,owner.suName,owner.nsuId]);
+        if(!owned.rows?.length)return res.status(403).json({error:"Storia non disponibile per l’importazione nel tuo archivio."});
+        const parts=await query(`
+          SELECT c.sequence_number::text,c.content,a.display_name
+          FROM ct_contributions c JOIN ct_authors a ON a.id=c.author_id AND a.story_id=c.story_id
+          WHERE c.story_id=$1 ORDER BY c.sequence_number
+        `,[body.story_id]);
+        const contributions=(parts.rows||[]).map(([sequence,content,author])=>({sequence_number:Number(sequence),content:content||"",author:author||""}));
+        return res.status(200).json({ok:true,story_id:body.story_id,title:owned.rows[0][1],status:owned.rows[0][2],
+          contributions,contribution_count:contributions.length,text:contributions.map(c=>c.content).join(" "),
+          owner_nsu_id:owner.nsuId,owner_su_name:owner.suName});
+      }
       const resetToken=crypto.randomBytes(32).toString("base64url");
       // UPDATE singolo e atomico: cambia esclusivamente il token del link
       // creatore, lasciando intatti autori, contributi e inviti degli altri.
@@ -183,10 +218,10 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
           AND i.author_id=s.creator_author_id
           AND s.creator_identity_kind='NSU'
           AND s.creator_su_name=$2 AND s.creator_nsu_id=$3
-          AND s.status IN ('completed','interrupted') AND s.expires_at>now()
+          AND (s.status IN ('completed','interrupted') OR ($5='owner_open' AND s.status='open')) AND s.expires_at>now()
           AND i.revoked_at IS NULL AND i.expires_at>now()
         RETURNING s.id::text,s.title
-      `,[body.story_id,owner.suName,owner.nsuId,hash(resetToken)]);
+      `,[body.story_id,owner.suName,owner.nsuId,hash(resetToken),action]);
       if(!result.rows?.length)
         return res.status(403).json({error:"No eligible completed story owned by this NSU, or creator invitation expired"});
       res.setHeader("Pragma","no-cache");
@@ -542,3 +577,4 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
     });
   }
 }
+

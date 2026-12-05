@@ -6,6 +6,7 @@ import traceEndpoint from '../../lib/traceEndpoint.js';
 // Modulo Continua Tu isolato: riutilizza questa funzione serverless nel piano Hobby.
 import continuaTuCreateHandler from '../../lib/continuaTuCreate.js';
 import continuaTuCollaborate from '../../lib/continuaTuCollaborate.js';
+import continuaTuGuest from '../../lib/continuaTuGuest.js';
 /** FANTASMIA TRACE 5B-R2 / 2.1 — AI/api/admin/login.ts.
  * Solo osservatori di ingresso/errori; argomenti e risultati originali conservati. */
 import {tracePoint as __fantasmiaTracePoint,withTrace as __fantasmiaWithTrace,withTraceRequest as __fantasmiaWithTraceRequest} from "../../lib/traceRuntime.js";
@@ -528,6 +529,7 @@ function resolveHubUrl(record: any): string | undefined {
   // Solo rewrite /api/continua-tu/create: non altera le azioni login esistenti.
   if (req.query?.__fantasmia_ct_create_endpoint === '1') return continuaTuCreateHandler(req,res);
   if (req.query?.__fantasmia_ct_collab_endpoint === '1') return continuaTuCollaborate(req,res);
+  if (req.query?.__fantasmia_ct_guest_endpoint === '1') return continuaTuGuest(req,res);
   if (req.query?.__fantasmia_trace_endpoint === '1') return traceEndpoint(req,res);
 /* TRACE 2.1 */ __fantasmiaTracePoint("api/admin/login.ts","handler_L475_C1");
 
@@ -1345,3 +1347,4 @@ function resolveHubUrl(record: any): string | undefined {
 }
 
 export default __fantasmiaWithTrace("api/admin/login.ts",handler);
+

@@ -7,6 +7,10 @@
   },
   "rewrites": [
     {
+      "source": "/api/continua-tu/guest",
+      "destination": "/api/admin/login?__fantasmia_ct_guest_endpoint=1"
+    },
+    {
       "source": "/api/continua-tu/collaborate",
       "destination": "/api/admin/login?__fantasmia_ct_collab_endpoint=1"
     },
@@ -25,3 +29,4 @@
     }
   }
 }
+

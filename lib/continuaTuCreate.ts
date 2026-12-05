@@ -3,7 +3,7 @@
  * Percorso: AI/lib/continuaTuCreate.ts
  *
  * Test iniziale: stato della connessione e creazione atomica di una storia.
- * Solo Preview: creazione riservata a NSU remoto abbonato; SU NON ammesso.
+ * Creazione riservata a NSU remoto abbonato; SU NON ammesso.
  * Non accede a Redis; non modifica TRACE/rooms/login.
  * Non effettuare il merge prima dei test e dell'autorizzazione.
  *
@@ -15,13 +15,10 @@
 import type { NextApiRequest, NextApiResponse } from "next";
 import crypto from "node:crypto";
 import { authenticatedNsu } from "./continuaTuIdentity.js";
+import {ctQueries as neonQueries,ctEnabled,ctOriginAllowed,ctProduction} from "./continuaTuDatabase.js";
 
 // Solo le anteprime del progetto WEB; il wildcard *.vercel.app NON è accettato.
-const ALLOWED_ORIGINS = [
-  /^https:\/\/fantasmia-[a-z0-9-]+-rogers-projects-68a7bd87\.vercel\.app$/,
-  /^https:\/\/fantasmia-web-[a-z0-9-]+\.vercel\.app$/,
-  "http://localhost:5173",
-];
+
 
 function cors(req: NextApiRequest, res: NextApiResponse): boolean {
   const origin = String(req.headers.origin ?? "");
@@ -29,9 +26,7 @@ function cors(req: NextApiRequest, res: NextApiResponse): boolean {
   res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization");
   res.setHeader("Vary", "Origin");
   if (!origin) return true;
-  if (!ALLOWED_ORIGINS.some((rule) =>
-    typeof rule === "string" ? rule === origin : rule.test(origin)
-  )) return false;
+  if (!ctOriginAllowed(origin)) return false;
   res.setHeader("Access-Control-Allow-Origin", origin);
   return true;
 }
@@ -46,39 +41,10 @@ type NeonResponse = { results?: NeonResult[] } & NeonResult;
  * La connection string non viene mai inviata al browser o registrata nei log.
  * Nessuna dipendenza npm aggiuntiva richiesta.
  */
-async function neonQueries(queries: Query[]): Promise<NeonResult[]> {
-  const connectionString = process.env.CONTINUA_TU_TEST_DATABASE_URL;
-  if (!connectionString) throw new Error("CT_DB_NOT_CONFIGURED");
-  const parsed = new URL(connectionString);
-  if (!["postgresql:", "postgres:"].includes(parsed.protocol) ||
-      !/^([a-z0-9-]+\.)+neon\.tech$/i.test(parsed.hostname)) {
-    throw new Error("CT_DB_INVALID_HOST");
-  }
-  const apiHost = parsed.hostname.replace(/^[^.]+\./, "api.");
-  const response = await fetch("https://" + apiHost + "/sql", {
-    method: "POST",
-    headers: {
-      "Neon-Connection-String": connectionString,
-      "Neon-Raw-Text-Output": "true",
-      "Neon-Array-Mode": "true",
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(
-      queries.length === 1 ? queries[0] : { queries }
-    ),
-    signal: AbortSignal.timeout(10000),
-  });
-  if (!response.ok) throw new Error("CT_DB_QUERY_FAILED_" + response.status);
-  const json = (await response.json()) as NeonResponse;
-  if (queries.length === 1) return [json];
-  if (!Array.isArray(json.results) || json.results.length !== queries.length)
-    throw new Error("CT_DB_RESPONSE_INVALID");
-  return json.results;
-}
 
 export default async function continuaTuCreateHandler(req: NextApiRequest, res: NextApiResponse) {
-  // Critico: impossibile usare accidentalmente il database di TEST in produzione.
-  if (process.env.VERCEL_ENV !== "preview")
+  // Produzione abilitata soltanto con configurazione esplicita e schema separato.
+  if (!ctEnabled())
     return res.status(404).json({ error: "Not found" });
 
   if (!cors(req, res))
@@ -105,7 +71,7 @@ export default async function continuaTuCreateHandler(req: NextApiRequest, res: 
       const v2Ready=v2Check.rows?.[0]?.[0]==="5" && v2Index.rows?.[0]?.[0]==="true";
       const ready = schemaReady && limitColumnReady && v2Ready;
       return res.status(ready ? 200 : 503)
-        .json({ ok: ready, mode: "preview", schema_ready: schemaReady,
+        .json({ ok: ready, mode: ctProduction()?"production":"preview", schema_ready: schemaReady,
           max_contributions_ready: limitColumnReady, v2_ready:v2Ready,
           ...(!v2Ready ? {error:"Neon TEST: eseguire AI/docs/continua-tu-v2-migration.sql"} : {}) });
     }
@@ -226,3 +192,4 @@ export default async function continuaTuCreateHandler(req: NextApiRequest, res: 
     return res.status(500).json({ error: "Continua Tu test API failed; CT_CREATE_INTERNAL" });
   }
 }
+

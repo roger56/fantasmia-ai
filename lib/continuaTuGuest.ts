@@ -1,4 +1,4 @@
-/** AI/lib/continuaTuGuest.ts — iscrizione facoltativa degli invitati CT (solo Preview).
+/** AI/lib/continuaTuGuest.ts — iscrizione facoltativa degli invitati CT.
  * GHOST è un SU ESISTENTE creato manualmente dall'ADMIN: questo modulo non lo crea,
  * non cambia le sue credenziali e non restituisce token/password al visitatore.
  * L'OTL segue il protocollo NSU_ONE_TIME v2 esistente, con identità per access_id.
@@ -8,13 +8,13 @@ import crypto from 'node:crypto';
 import {Redis} from '@upstash/redis';
 import {Resend} from 'resend';
 import {isContinuaTuInvitedGuest} from './continuaTuCollaborate.js';
+import {ctEnabled,ctOriginAllowed,ctProduction} from './continuaTuDatabase.js';
 
-const originAllowed=(origin:string)=>/^https:\/\/fantasmia-[a-z0-9-]+-rogers-projects-68a7bd87\.vercel\.app$/.test(origin);
 export default async function continuaTuGuest(req:NextApiRequest,res:NextApiResponse){
- if(process.env.VERCEL_ENV!=='preview')return res.status(404).json({error:'Not found'});
+ if(!ctEnabled())return res.status(404).json({error:'Not found'});
  const origin=String(req.headers.origin||'');
  res.setHeader('Vary','Origin');res.setHeader('Cache-Control','no-store');
- if(!originAllowed(origin))return res.status(403).json({error:'Origine non consentita.'});
+ if(!ctOriginAllowed(origin))return res.status(403).json({error:'Origine non consentita.'});
  res.setHeader('Access-Control-Allow-Origin',origin);
  res.setHeader('Access-Control-Allow-Methods','POST,OPTIONS');res.setHeader('Access-Control-Allow-Headers','Content-Type');
  if(req.method==='OPTIONS')return res.status(204).end();
@@ -37,8 +37,8 @@ export default async function continuaTuGuest(req:NextApiRequest,res:NextApiResp
     ghost.enabled===false||ghost.suspended===true)
     return res.status(503).json({error:'L’accesso di prova non è ancora disponibile. Potrai riprovare più tardi.'});
   const digest=(value:string)=>crypto.createHash('sha256').update(value).digest('hex');
-  const invitationKey='ct:guest:preview:invite:'+digest(body.access_token);
-  const emailKey='ct:guest:preview:mail:'+digest(email);
+  const invitationKey='ct:guest:'+(ctProduction()?'production':'preview')+':invite:'+digest(body.access_token);
+  const emailKey='ct:guest:'+(ctProduction()?'production':'preview')+':mail:'+digest(email);
   // Un invito non può essere usato come servizio di invio email arbitrario.
   // Limite conservativo di un invio per invito/email ogni 12 ore, senza polling.
   if(!await redis.set(invitationKey,'pending',{nx:true,ex:43200}))

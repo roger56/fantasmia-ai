@@ -1,5 +1,5 @@
 /**
- * FANTASMIA — CONTINUA TU — API COLLABORAZIONE (Preview TEST)
+ * FANTASMIA — CONTINUA TU — API COLLABORAZIONE
  * Percorso: AI/lib/continuaTuCollaborate.ts
  *
  * POST JSON, `action`:
@@ -13,23 +13,20 @@
  *
  * L'invito personale è una capability: un URL pubblico NON deve includere
  * credenziali SU. Le stringhe segrete sono memorizzate solo sotto SHA-256.
- * Questa API è disponibile soltanto su Vercel Preview.
+ * Preview su tabelle di prova; produzione abilitata separatamente nello schema ct_live.
  * Nessun nuovo processo serverless: /api/admin/login è il dispatcher.
  */
 import type { NextApiRequest, NextApiResponse } from "next";
 import crypto from "node:crypto";
 import { authenticatedNsu } from "./continuaTuIdentity.js";
+import {ctQuery as query,CtQueryFailure,ctEnabled,ctOriginAllowed} from "./continuaTuDatabase.js";
 
 type Query = { query: string; params: string[] };
 type Result = { rows?: (string | null)[][] };
 // Valore provvisorio per il test; in versione definitiva sarà letto dalla
 // configurazione ADMIN/SU (incluso GHOST) e fissato sulla singola storia.
 const MAX_AUTHORS_TEST = 10;
-const ALLOWED_ORIGINS: Array<string | RegExp> = [
-  /^https:\/\/fantasmia-[a-z0-9-]+-rogers-projects-68a7bd87\.vercel\.app$/,
-  /^https:\/\/fantasmia-web-[a-z0-9-]+\.vercel\.app$/,
-  "http://localhost:5173",
-];
+
 
 function hash(value: string) { return crypto.createHash("sha256").update(value).digest("hex"); }
 function tokenValid(s: unknown): s is string {
@@ -45,57 +42,9 @@ function cors(req: NextApiRequest, res: NextApiResponse): boolean {
   res.setHeader("Access-Control-Allow-Headers","Content-Type,Authorization");
   res.setHeader("Vary","Origin");
   if (!origin) return true;
-  if (!ALLOWED_ORIGINS.some((rule) => typeof rule === "string" ? origin === rule : rule.test(origin))) return false;
+  if (!ctOriginAllowed(origin)) return false;
   res.setHeader("Access-Control-Allow-Origin",origin);
   return true;
-}
-
-/**
- * Neon SQL over HTTPS.
- * Ogni operazione di lettura/scrittura è una SINGOLA istruzione SQL atomica,
- * anche con CTE. Non sono mai interpolate stringhe ricevute dal client.
- */
-class CtQueryFailure extends Error {
-  constructor(readonly diagnosticCode: string, readonly operation: string) {
-    super(diagnosticCode);
-    this.name = "CtQueryFailure";
-  }
-}
-
-/** Il codice SQLSTATE identifica l'errore senza esporre SQL, parametri o dettagli. */
-async function query(sql: string, params: string[], operation = "query"): Promise<Result> {
-  const connectionString = process.env.CONTINUA_TU_TEST_DATABASE_URL;
-  if (!connectionString) throw Error("CT_DB_NOT_CONFIGURED");
-  const parsed = new URL(connectionString);
-  if (!["postgresql:", "postgres:"].includes(parsed.protocol) ||
-      !/^([a-z0-9-]+\.)+neon\.tech$/i.test(parsed.hostname))
-    throw Error("CT_DB_INVALID_HOST");
-  const host = parsed.hostname.replace(/^[^.]+\./,"api.");
-  const response = await fetch("https://" + host + "/sql",{
-    method:"POST",
-    headers:{
-      "Neon-Connection-String":connectionString,
-      "Neon-Raw-Text-Output":"true",
-      "Neon-Array-Mode":"true",
-      "Content-Type":"application/json",
-    },
-    body:JSON.stringify({query:sql,params}),
-    signal:AbortSignal.timeout(10000),
-  });
-  if (!response.ok) {
-    // Il messaggio/DETAIL del database può contenere dati o credenziali:
-    // viene scartato. Esporre soltanto HTTP e SQLSTATE strutturato.
-    const failure: unknown = await response.json().catch(() => null);
-    const sqlstate = failure && typeof failure === "object" &&
-      "code" in failure && typeof failure.code === "string" &&
-      /^[0-9A-Z]{5}$/.test(failure.code) ? failure.code : "UNKNOWN";
-    throw new CtQueryFailure(
-      "CT_DB_HTTP_" + response.status + "_SQLSTATE_" + sqlstate, operation
-    );
-  }
-  const result = await response.json() as Result;
-  if (!Array.isArray(result.rows)) throw Error("CT_RESPONSE_INVALID");
-  return result;
 }
 
 const accessFilter = `
@@ -117,7 +66,7 @@ export async function isContinuaTuInvitedGuest(storyId:string,token:string):Prom
 
 /** Non espone mai il token degli altri autori. */
 export default async function continuaTuCollaborate(req:NextApiRequest,res:NextApiResponse) {
-  if (process.env.VERCEL_ENV !== "preview") return res.status(404).json({error:"Not found"});
+  if (!ctEnabled()) return res.status(404).json({error:"Not found"});
   if (!cors(req,res)) return res.status(403).json({error:"Origin not allowed"});
   if (req.method === "OPTIONS") return res.status(204).end();
   if (req.method !== "POST") return res.status(405).json({error:"Method not allowed"});

@@ -1,3 +1,4 @@
+import {saveSuOwnedRecord} from './adminSuperusers.js';
 /** AI/lib/continuaTuGuest.ts — iscrizione facoltativa degli invitati CT.
  * GHOST è un SU ESISTENTE creato manualmente dall'ADMIN: questo modulo non lo crea,
  * non cambia le sue credenziali e non restituisce token/password al visitatore.
@@ -56,8 +57,8 @@ export default async function continuaTuGuest(req:NextApiRequest,res:NextApiResp
    const record={access_id:accessId,su_name:'ghost',username,revoked:false,created_at:now,
     invite_exp,ttl_h,permanent:false,label:'Iscrizione da Continua Tu',client_email:email,
     ...(su_email?{su_email}:{}),source:'ct-guest',consent_at:new Date(now).toISOString()};
-   await redis.set('ot_access:'+accessId,record);recorded=true;
-   await redis.sadd('auth:remote_list:ghost',accessId);
+   if(!await saveSuOwnedRecord(redis,'ghost','ot_access:'+accessId,'auth:remote_list:ghost',accessId,record,undefined,true)) throw Error('SU_SUSPENDED');
+   recorded=true;
    const payload={v:2,type:'NSU_ONE_TIME',username,access_id:accessId,su_name:'ghost',ttl_h,iat:now,
     invite_exp,permanent:false,client_email:email,...(su_email?{su_email}:{}),created_by:'SU',source:'ct-guest'};
    const json=JSON.stringify(payload);
@@ -80,3 +81,4 @@ export default async function continuaTuGuest(req:NextApiRequest,res:NextApiResp
   return res.status(503).json({error:'Iscrizione temporaneamente non disponibile. Riprova più tardi.'});
  }
 }
+

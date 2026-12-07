@@ -7,6 +7,7 @@ import traceEndpoint from '../../lib/traceEndpoint.js';
 import continuaTuCreateHandler from '../../lib/continuaTuCreate.js';
 import continuaTuCollaborate from '../../lib/continuaTuCollaborate.js';
 import continuaTuGuest from '../../lib/continuaTuGuest.js';
+import adminSuperusers, {suAccessAllowed, saveSuOwnedRecord} from '../../lib/adminSuperusers.js';
 /** FANTASMIA TRACE 5B-R2 / 2.1 — AI/api/admin/login.ts.
  * Solo osservatori di ingresso/errori; argomenti e risultati originali conservati. */
 import {tracePoint as __fantasmiaTracePoint,withTrace as __fantasmiaWithTrace,withTraceRequest as __fantasmiaWithTraceRequest} from "../../lib/traceRuntime.js";
@@ -570,46 +571,15 @@ function resolveHubUrl(record: any): string | undefined {
     Crea o aggiorna un Superuser.
     ==================================================
   */
-  if (body?.action === "su_create") {
-    if (!verifyAdminBearer(req)) {
-      return res.status(401).json({ error: "admin only" });
-    }
-
-    const suName = normalizeSuName(body.su_name);
-    const suPass = String(body.su_password || "").trim();
-	const suEmail = String(body.su_email || "").trim().toLowerCase();
-	const suCell = String(body.su_cell || "").trim();
-    const hubUrlInput = String(body.hub_url || "").trim();
-
-    if (!suName) {
-      return res.status(400).json({ error: "missing su_name" });
-    }
-	if (!suEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(suEmail)) {
-	  return res.status(400).json({ error: "missing/invalid su_email" });
-	}
-
-	if (!suCell || !/^\+?[\d\s-]{8,}$/.test(suCell)) {
-	  return res.status(400).json({ error: "missing/invalid su_cell" });
-	}
-
-    if (!suPass) {
-      return res.status(400).json({ error: "missing su_password" });
-    }
-
-    const previous = await redis.get<any>(KEY_SU(suName));
-    const passwordRecord = hashPasswordPBKDF2(suPass);
-    const hubUrl = hubUrlInput || previous?.hub_url || undefined;
-
-    await redis.set(KEY_SU(suName), {
-	  su_name: suName,
-	  su_email: suEmail,
-	  su_cell: suCell,
-	  ...passwordRecord,
-	  updated_at: Date.now(),
-	  ...(hubUrl ? { hub_url: hubUrl } : {}),
-	});
-
-    return res.status(200).json({ success: true, token: "", role: "ADMIN" });
+  // ADMIN CRUD separato: non restituisce credenziali o JWT SU all'amministratore.
+  if (String(body?.action || '').startsWith('admin_su_') || body?.action === 'su_create') {
+    if (!verifyAdminBearer(req)) return res.status(401).json({error:'Accesso riservato all’ADMIN.'});
+    return adminSuperusers(req,res,redis,body.action==='su_create'?{...body,action:'admin_su_create'}:body);
+  }
+  // Il blocco riguarda le sole operazioni SU. NSU già autorizzati restano operativi.
+  const operationSu = verifySuBearer(req);
+  if (operationSu.ok && operationSu.su_name && !await suAccessAllowed(redis,operationSu.su_name,req)) {
+    return res.status(403).json({error:'Accesso SU sospeso o sessione non più valida.',code:'SU_ACCESS_DENIED'} as any);
   }
 
    /*
@@ -660,6 +630,9 @@ function resolveHubUrl(record: any): string | undefined {
     }
 
     const stored = await redis.get<any>(KEY_SU(suName));
+    if (stored?.enabled === false || stored?.enabled === 0 || stored?.enabled === '0' || stored?.suspended === true || (!stored && await redis.exists(`auth:su_deleted:${suName}`))) {
+      return res.status(403).json({error:'Accesso SU sospeso o rimosso.',code:'SU_ACCESS_DENIED'} as any);
+    }
 
     if (!stored?.hash_hex || !stored?.salt_hex) {
       return res.status(401).json({ error: "Invalid credentials" });
@@ -688,6 +661,7 @@ function resolveHubUrl(record: any): string | undefined {
       {
         role: "SUPERUSER",
         su_name: suName,
+        ...(stored.auth_version ? {auth_version:stored.auth_version} : {}),
         iat: nowSec,
         exp,
       },
@@ -757,7 +731,7 @@ function resolveHubUrl(record: any): string | undefined {
     const now = Date.now();
     const existingNsu = await redis.get<any>(KEY_NSU(suName, nsuId));
 
-    await redis.set(KEY_NSU(suName, nsuId), {
+    const nsuRecord = {
       // Mantiene tutti i metadati e collegamenti già presenti.
       // In particolare, un reset/aggiornamento non deve riattivare
       // l'autorizzazione iniziale né perdere dati associativi.
@@ -789,9 +763,11 @@ function resolveHubUrl(record: any): string | undefined {
       created_at: existingNsu?.created_at || now,
       updated_at: now,
       ...(hubUrl ? { hub_url: hubUrl } : {}),
-    });
-
-    await redis.sadd(KEY_NSU_LIST(suName), nsuId);
+    };
+    const suClaims=JSON.parse(Buffer.from(String(req.headers.authorization).split('.')[1],'base64url').toString());
+    if (!await saveSuOwnedRecord(redis,suName,KEY_NSU(suName,nsuId),KEY_NSU_LIST(suName),nsuId,nsuRecord,suClaims.auth_version)) {
+      return res.status(403).json({error:'Accesso SU sospeso o sessione non più valida.'});
+    }
 
     return res.status(200).json({ success: true, token: "", role: "SUPERUSER" });
   }
@@ -1347,4 +1323,5 @@ function resolveHubUrl(record: any): string | undefined {
 }
 
 export default __fantasmiaWithTrace("api/admin/login.ts",handler);
+
 

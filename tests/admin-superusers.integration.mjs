@@ -108,6 +108,37 @@ try {
  await status('empty',false);await adapter.set('ot_access:orphan',{su_name:'empty',username:'old',revoked:true});
  await call({action:'admin_su_delete',su_name:'empty',revision:(await details('empty')).item.revision},admin,409);
  await adapter.del('ot_access:orphan');
+ // Regressione: profili cancellati dal browser, credenziali/OTL ancora centrali.
+ await adapter.set('auth:nsu:empty:hidden',{su_name:'empty',nsu_id:'hidden',display_name:'Vecchio locale',enabled:1,updated_at:1});
+ await adapter.set('ot_access:old-empty',{su_name:'empty',username:'Vecchio OTL',revoked:true,created_at:1});
+ await adapter.set('ot_access:foreign',{su_name:'alpha',username:'Non toccare',created_at:1});
+ let cleanup=await details('empty');assert.equal(cleanup.nsu.length,2);assert(cleanup.nsu.every(row=>row.indexed===false));
+ let row=cleanup.nsu.find(x=>x.kind==='local');
+ const removal=(sheet,target)=>({action:'admin_su_remove_nsu',su_name:'empty',revision:sheet.item.revision,nsu_id:target.id,nsu_revision:target.revision,confirm_removal:true});
+ await call({...removal(cleanup,row),confirm_removal:false},admin,400);
+ await call({...removal(cleanup,row),nsu_id:'access:foreign'},admin,400);
+ await adapter.set('auth:nsu:empty:hidden',{...await adapter.get('auth:nsu:empty:hidden'),updated_at:2});
+ await call(removal(cleanup,row),admin,409);assert(await adapter.exists('auth:nsu:empty:hidden'));
+ cleanup=await details('empty');row=cleanup.nsu.find(x=>x.kind==='local');
+ cleanup=await call(removal(cleanup,row));assert.equal(await adapter.exists('auth:nsu:empty:hidden'),0);
+ row=cleanup.nsu[0];cleanup=await call(removal(cleanup,row));assert.equal(cleanup.nsu.length,0);assert(await adapter.exists('ot_access:foreign'));
+ await adapter.sadd('auth:nsu_list:empty','already-gone');await adapter.sadd('auth:remote_list:empty','already-gone');
+ await call({action:'admin_su_delete',su_name:'empty',revision:cleanup.item.revision});assert.equal(await adapter.exists('auth:su:empty'),0);
+ // La normale cancellazione SU rimuove subito utenza e indice, con proprietà verificata.
+ await call({action:'admin_su_create',...form('sudel'),su_password:'test-sudel'},admin,201);
+ const deleter=(await call({action:'su_login',su_name:'sudel',su_password:'test-sudel'},null)).token;
+ await call({action:'nsu_create',nsu_id:'local',nsu_pin:'1234',display_name:'Da eliminare'},deleter);
+ const localToDelete=(await details('sudel')).nsu[0];
+ await call({action:'admin_su_remove_nsu',su_name:'sudel',revision:(await details('sudel')).item.revision,nsu_id:localToDelete.id,nsu_revision:localToDelete.revision,confirm_removal:true},admin,409);
+ await call({action:'nsu_delete',target_id:'credentials:local',confirm_removal:true},admin,401);
+ await call({action:'nsu_delete',target_id:'access:foreign',confirm_removal:true},deleter,400);
+ await call({action:'nsu_delete',su_name:'alpha',target_id:'credentials:local',confirm_removal:true},deleter);
+ assert.equal(await adapter.exists('auth:nsu:sudel:local'),0);assert.equal((await adapter.smembers('auth:nsu_list:sudel')).length,0);assert(await adapter.exists('auth:nsu:alpha:local'));
+ await call({action:'nsu_login',su_name:'sudel',nsu_id:'local',nsu_pin:'1234'},null,401);
+ const oldInvite=await call({username:'Da eliminare'},deleter,200,{},otl);
+ await call({action:'nsu_delete',target_id:'access:'+oldInvite.access_id,confirm_removal:true},deleter);
+ assert.equal(await adapter.exists('ot_access:'+oldInvite.access_id),0);assert.equal((await adapter.smembers('auth:remote_list:sudel')).length,0);
+ await status('sudel',false);await call({action:'admin_su_delete',su_name:'sudel',revision:(await details('sudel')).item.revision});
  // La stessa primitive atomica chiude la corsa sospensione/nuovo accesso.
  await build({absWorkingDir:process.cwd(),entryPoints:['../lib/adminSuperusers.ts'],bundle:true,format:'esm',platform:'node',outfile:bundle('helpers-test.mjs'),packages:'external'});
  const helpers=await import(bundle('helpers-test.mjs'));

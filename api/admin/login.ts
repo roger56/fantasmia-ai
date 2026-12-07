@@ -7,7 +7,7 @@ import traceEndpoint from '../../lib/traceEndpoint.js';
 import continuaTuCreateHandler from '../../lib/continuaTuCreate.js';
 import continuaTuCollaborate from '../../lib/continuaTuCollaborate.js';
 import continuaTuGuest from '../../lib/continuaTuGuest.js';
-import adminSuperusers, {suAccessAllowed, saveSuOwnedRecord} from '../../lib/adminSuperusers.js';
+import adminSuperusers, {suAccessAllowed, saveSuOwnedRecord, removeNsuRecord} from '../../lib/adminSuperusers.js';
 /** FANTASMIA TRACE 5B-R2 / 2.1 — AI/api/admin/login.ts.
  * Solo osservatori di ingresso/errori; argomenti e risultati originali conservati. */
 import {tracePoint as __fantasmiaTracePoint,withTrace as __fantasmiaWithTrace,withTraceRequest as __fantasmiaWithTraceRequest} from "../../lib/traceRuntime.js";
@@ -770,6 +770,18 @@ function resolveHubUrl(record: any): string | undefined {
     }
 
     return res.status(200).json({ success: true, token: "", role: "SUPERUSER" });
+  }
+
+  // Eliminazione centrale eseguita prima della cancellazione del profilo locale.
+  if(body?.action==='nsu_delete') {
+    const auth=verifySuBearer(req);
+    if(!auth.ok||!auth.su_name)return res.status(401).json({error:'superuser only'});
+    if(body.confirm_removal!==true||typeof body.target_id!=='string')return res.status(400).json({error:'Conferma la rimozione dell’utenza.'});
+    try {
+      const claims=JSON.parse(Buffer.from(String(req.headers.authorization).split('.')[1],'base64url').toString());
+      if(!await removeNsuRecord(redis,auth.su_name,body.target_id,{authVersion:claims.auth_version}))return res.status(409).json({error:'Utenza modificata. Aggiorna l’elenco e riprova.'});
+      return res.status(200).json({success:true,token:'',role:'SUPERUSER'});
+    }catch {return res.status(400).json({error:'Impossibile rimuovere questa utenza dal server.'});}
   }
 
   /*

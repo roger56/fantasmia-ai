@@ -55,22 +55,39 @@ async function getMany(redis:Redis,keys:string[]):Promise<any[]> {
   return result;
 }
 
-/** Si leggono solo indici e record già centrali; nessuna modifica o migrazione. */
-async function directory(redis:Redis,name:string) {
+/** Le scansioni complete sono solo su apertura scheda/eliminazione, non periodiche. */
+async function scanKeys(redis:Redis,pattern:string) {
+  const found=new Set<string>();let cursor='0';let pages=0;
+  do {
+    const [next,keys]=await redis.scan(cursor,{match:pattern,count:200});cursor=String(next);
+    keys.forEach(key=>found.add(key));
+    if(++pages>=100&&cursor!=='0')throw new Error('Directory scan incomplete');
+  }while(cursor!=='0');
+  return [...found];
+}
+const recordRevision=(record:any)=>crypto.createHash('sha256').update(JSON.stringify(record)).digest('hex');
+
+/** Scheda completa: rende visibili anche credenziali e accessi storici non indicizzati.
+ * Non si importano profili locali e non si ricreano utenze o indici. */
+async function directory(redis:Redis,name:string,complete=false) {
   const [credentials,remotes]=await Promise.all([
     redis.smembers<string[]>(`auth:nsu_list:${name}`),redis.smembers<string[]>(`auth:remote_list:${name}`)
   ]);
-  const keys=[...credentials.map(id=>`auth:nsu:${name}:${id}`),...remotes.map(id=>`ot_access:${id}`)];
-  const rows=await getMany(redis,keys);
-  const items:any[]=[];
+  const indexed=new Set([...credentials.map(id=>`auth:nsu:${name}:${id}`),...remotes.map(id=>`ot_access:${id}`)]);
+  const keys=new Set(indexed);
+  if(complete) {
+    const [local,remote]=await Promise.all([scanKeys(redis,`auth:nsu:${globEscape(name)}:*`),scanKeys(redis,'ot_access:*')]);
+    local.forEach(key=>keys.add(key));remote.forEach(key=>keys.add(key));
+  }
+  const allKeys=[...keys],rows=await getMany(redis,allKeys),items:any[]=[];
   rows.forEach((record,index)=>{
-    if(!record || (record.su_name && normalize(record.su_name)!==name)) return;
-    const credential=index<credentials.length;
-    if(!credential && normalize(record.su_name)!==name) return;
+    const key=allKeys[index],credential=key.startsWith(`auth:nsu:${name}:`);
+    if(!record || (record.su_name&&normalize(record.su_name)!==name))return;
+    if(!credential&&normalize(record.su_name)!==name)return;
+    const id=key.slice(credential?`auth:nsu:${name}:`.length:'ot_access:'.length);
     const kind=credential?(record.access_type==='remote'?'remote':'local'):(record.permanent===true?'remote':'otl');
-    items.push({
-      id:credential?`credentials:${credentials[index]}`:`access:${remotes[index-credentials.length]}`,
-      name:credential?(record.display_name||record.nsu_id||credentials[index]):(record.username||'NSU remoto'),
+    items.push({id:(credential?'credentials:':'access:')+id,revision:recordRevision(record),indexed:indexed.has(key),
+      name:credential?(record.display_name||record.nsu_id||id):(record.username||'NSU remoto'),
       kind,enabled:credential?(record.enabled===true||record.enabled===1||record.enabled==='1'):record.revoked!==true,
       email:credential?'':String(record.client_email||''),
       created_at:nullable(record.created_at),last_login:nullable(record.last_login||record.first_login_at),
@@ -78,11 +95,49 @@ async function directory(redis:Redis,name:string) {
       expires_at:credential?null:nullable(record.expires_at),invite_expires_at:credential?null:nullable(record.invite_exp),
       first_login_pending:credential&&record.first_login_pending===true,
       initial_authorization_hours:credential?nullable(record.initial_authorization_hours):null,
-      duration_hours:credential?null:nullable(record.ttl_h),
-    });
+      duration_hours:credential?null:nullable(record.ttl_h)});
   });
   items.sort((a,b)=>a.kind.localeCompare(b.kind)||String(a.name).localeCompare(String(b.name),'it'));
   return {items,counts:{local:items.filter(i=>i.kind==='local').length,remote:items.filter(i=>i.kind==='remote').length,otl:items.filter(i=>i.kind==='otl').length}};
+}
+
+/** Rimuove un singolo account/accesso dal server e dal suo indice, mai archivi locali.
+ * ADMIN: SU sospeso, revisione scheda e revisione della riga confermata.
+ * SU: solo proprie utenze, su_name ricavato dal JWT verificato dal dispatcher.
+ */
+export async function removeNsuRecord(redis:Redis,name:string,target:string,options:{suRevision?:string;nsuRevision?:string;suspended?:boolean;authVersion?:string}={}) {
+  const credential=target.startsWith('credentials:'),remote=target.startsWith('access:');
+  const id=target.slice(credential?'credentials:'.length:'access:'.length);
+  if((!credential&&!remote)||!id||id.length>200||/[\u0000-\u001f]/.test(id))throw new InputError('Identificativo utenza non valido.');
+  const key=credential?`auth:nsu:${name}:${id}`:`ot_access:${id}`;
+  const record=await redis.get<any>(key);
+  if(record&&((record.su_name&&normalize(record.su_name)!==name)||(!credential&&normalize(record.su_name)!==name)))throw new InputError('L’utenza appartiene a un altro SU.');
+  if(options.nsuRevision&&(!record||recordRevision(record)!==options.nsuRevision))return false;
+  const owner=await redis.get<any>(suKey(name));
+  if(!owner||(options.suRevision&&revision(owner)!==options.suRevision))return false;
+  if(!options.suspended&&owner.auth_version&&owner.auth_version!==options.authVersion)return false;
+  const updatedOwner={...owner,admin_revision:crypto.randomUUID(),updated_at:Date.now()};
+  const result=await redis.eval<string[],number>(`
+    local rawSu=redis.call('GET',KEYS[1]);if not rawSu then return 0 end
+    local su=cjson.decode(rawSu)
+    if (su.admin_revision or tostring(su.updated_at or 'legacy'))~=ARGV[1] then return 0 end
+    local isDisabled=su.enabled==false or su.enabled==0 or su.enabled=='0' or su.suspended==true
+    if (ARGV[3]=='1')~=isDisabled then return 0 end
+    local function same(a,b)
+      if type(a)~=type(b) then return false end
+      if type(a)~='table' then return a==b end
+      for k,v in pairs(a) do if not same(v,b[k]) then return false end end
+      for k,v in pairs(b) do if a[k]==nil then return false end end
+      return true
+    end
+    local raw=redis.call('GET',KEYS[2])
+    if ARGV[2]=='' then if raw then return 0 end
+    else if not raw or not same(cjson.decode(raw),cjson.decode(ARGV[2])) then return 0 end end
+    redis.call('DEL',KEYS[2]);redis.call('SREM',KEYS[3],ARGV[4]);
+    redis.call('SET',KEYS[1],ARGV[5]);return 1
+  `,[suKey(name),key,credential?`auth:nsu_list:${name}`:`auth:remote_list:${name}`],
+    [revision(owner),record?JSON.stringify(record):'',options.suspended?'1':'0',id,JSON.stringify(updatedOwner)]);
+  return result===1;
 }
 
 function publicSu(record:any,name:string,counts:any) {
@@ -133,25 +188,6 @@ async function replace(redis:Redis,name:string,expected:string,record:any) {
 }
 const globEscape=(name:string)=>name.replace(/[\\*?\[\]]/g,'\\$&');
 
-/** Controllo conservativo per eliminazione: include record non presenti negli indici.
- * Le scansioni sono limitate; se non completabili non si concede l'eliminazione.
- */
-async function hasUnindexedDependencies(redis:Redis,name:string):Promise<boolean> {
-  for(const pattern of [`auth:nsu:${globEscape(name)}:*`,'ot_access:*']) {
-    let cursor='0';let pages=0;
-    do {
-      const [next,keys]=await redis.scan(cursor,{match:pattern,count:200});cursor=String(next);
-      if(pattern.startsWith('auth:nsu:')&&keys.length) return true;
-      if(pattern==='ot_access:*') {
-        const rows=await getMany(redis,keys);
-        if(rows.some(row=>row&&normalize(row.su_name)===name)) return true;
-      }
-      if(++pages>=100&&cursor!=='0') return true;
-    }while(cursor!=='0');
-  }
-  return false;
-}
-
 /** Il chiamante ha già verificato che il bearer sia ADMIN. */
 export default async function adminSuperusers(req:NextApiRequest,res:NextApiResponse,redis:Redis,body:any) {
   res.setHeader('Cache-Control','no-store');
@@ -186,23 +222,37 @@ export default async function adminSuperusers(req:NextApiRequest,res:NextApiResp
     const current=await redis.get<any>(suKey(name));
     if(!current)return res.status(404).json({error:'SU non trovato. Aggiorna l’elenco.'});
     if(action==='admin_su_get') {
-      const data=await directory(redis,name);
+      const data=await directory(redis,name,true);
       return res.status(200).json({success:true,item:publicSu(current,name,data.counts),nsu:data.items});
     }
-    if(!['admin_su_update','admin_su_password','admin_su_status','admin_su_delete'].includes(action)) return res.status(400).json({error:'Operazione non riconosciuta.'});
+    if(!['admin_su_update','admin_su_password','admin_su_status','admin_su_delete','admin_su_remove_nsu'].includes(action)) return res.status(400).json({error:'Operazione non riconosciuta.'});
     if(typeof body.revision!=='string'||body.revision!==revision(current)) return res.status(409).json({error:'La scheda è stata modificata. Riaprila prima di salvare.'});
+    if(action==='admin_su_remove_nsu') {
+      if(!disabled(current))return res.status(409).json({error:'Sospendi il SU prima di rimuovere utenze o accessi da questa scheda.'});
+      if(body.confirm_removal!==true||typeof body.nsu_id!=='string'||typeof body.nsu_revision!=='string')return res.status(400).json({error:'Conferma la rimozione dell’utenza selezionata.'});
+      if(!await removeNsuRecord(redis,name,body.nsu_id,{suRevision:body.revision,nsuRevision:body.nsu_revision,suspended:true}))return res.status(409).json({error:'L’utenza o la scheda è cambiata. Ricarica prima di rimuoverla.'});
+      const record=await redis.get<any>(suKey(name)),data=await directory(redis,name,true);
+      return res.status(200).json({success:true,item:publicSu(record,name,data.counts),nsu:data.items});
+    }
     if(action==='admin_su_delete') {
       if(name==='ghost')return res.status(409).json({error:'GHOST è collegato all’iscrizione Continua Tu e non può essere eliminato.'});
       if(!disabled(current))return res.status(409).json({error:'Sospendi il SU prima di eliminarlo.'});
-      const {items}=await directory(redis,name);
-      if(items.length||await hasUnindexedDependencies(redis,name)) return res.status(409).json({error:'Il SU ha NSU o accessi associati: puoi mantenerlo sospeso, ma non eliminarlo.'});
+      const {items}=await directory(redis,name,true);
+      if(items.length)return res.status(409).json({error:`Restano ${items.length} utenze/accessi sul server. Rimuovili singolarmente dall’elenco nella scheda prima di eliminare il SU.`});
       const removed=await redis.eval<string[],number>(`
         local raw=redis.call('GET',KEYS[1]);if not raw then return 0 end
         local su=cjson.decode(raw)
         if (su.admin_revision or tostring(su.updated_at or 'legacy'))~=ARGV[1] then return 0 end
+        -- Rimuove soltanto riferimenti a record già inesistenti; mai record attivi.
+        for _,id in ipairs(redis.call('SMEMBERS',KEYS[3])) do
+          if redis.call('EXISTS',ARGV[2]..id)==0 then redis.call('SREM',KEYS[3],id) end
+        end
+        for _,id in ipairs(redis.call('SMEMBERS',KEYS[4])) do
+          if redis.call('EXISTS','ot_access:'..id)==0 then redis.call('SREM',KEYS[4],id) end
+        end
         if redis.call('SCARD',KEYS[3])>0 or redis.call('SCARD',KEYS[4])>0 then return 0 end
         redis.call('SET',KEYS[2],'true');redis.call('DEL',KEYS[1],KEYS[3],KEYS[4]);return 1
-      `,[suKey(name),deletedKey(name),`auth:nsu_list:${name}`,`auth:remote_list:${name}`],[body.revision]);
+      `,[suKey(name),deletedKey(name),`auth:nsu_list:${name}`,`auth:remote_list:${name}`],[body.revision,`auth:nsu:${name}:`]);
       if(!removed)return res.status(409).json({error:'Dati cambiati o collegamenti presenti. Aggiorna la scheda.'});
       return res.status(200).json({success:true});
     }
@@ -212,7 +262,7 @@ export default async function adminSuperusers(req:NextApiRequest,res:NextApiResp
     if(!change)return res.status(400).json({error:'Stato non valido.'});
     const record={...current,...change,updated_at:Date.now(),admin_revision:crypto.randomUUID()};
     if(!await replace(redis,name,body.revision,record))return res.status(409).json({error:'La scheda è cambiata durante il salvataggio. Riaprila.'});
-    const data=await directory(redis,name);
+    const data=await directory(redis,name,true);
     return res.status(200).json({success:true,item:publicSu(record,name,data.counts)});
   } catch(error) {
     return res.status(error instanceof InputError?400:503).json({error:error instanceof InputError?error.message:'Gestione SU temporaneamente non disponibile. Riprova.'});

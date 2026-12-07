@@ -1,3 +1,4 @@
+import {verifyAdminSession} from '../../lib/adminSecurity.js';
 /** TRACE 2.4: import ESM espliciti per il runtime Node.js; logica operativa invariata. */
 /** FANTASMIA TRACE 5B-R2 / 2.1 — AI/api/admin/rooms.ts.
  * Solo osservatori di ingresso/errori; argomenti e risultati originali conservati. */
@@ -804,7 +805,7 @@ function maybeAssignObligationForTurn(group: GroupState): ObligationLogEntry | n
   }
   body = body || {};
   const action = String(body.action || "").trim();
-  const isAdmin = verifyAdmin(req);
+  const isAdmin = verifyAdmin(req) && await verifyAdminSession(redis,req);
 
   try {
     /* -------------------- LEGACY SINGLE ROOM -------------------- */
@@ -1928,3 +1929,4 @@ if (action === "create") {
 }
 
 export default __fantasmiaWithTrace("api/admin/rooms.ts",handler);
+

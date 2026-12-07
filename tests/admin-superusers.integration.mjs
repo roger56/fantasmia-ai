@@ -37,7 +37,8 @@ const handler=(await import(bundle('api-test.mjs'))).default;
 const otl=(await import(bundle('otl-test.mjs'))).default;
 const secret=process.env.ADMIN_JWT_SECRET;
 function jwt(role,extra={},lifetime=3600){const h=Buffer.from(JSON.stringify({alg:'HS256',typ:'JWT'})).toString('base64url'),p=Buffer.from(JSON.stringify({role,...extra,iat:Math.floor(Date.now()/1000),exp:Math.floor(Date.now()/1000)+lifetime})).toString('base64url');return h+'.'+p+'.'+crypto.createHmac('sha256',secret).update(h+'.'+p).digest('base64url');}
-const admin=jwt('ADMIN');let assertions=0;
+const admin=jwt('ADMIN',{admin_mfa:true,admin_mfa_env:'preview',jti:'crud-test-session'});
+await adapter.set('admin:security:v1:preview:session:crud-test-session',{version:'initial'},{ex:3600});let assertions=0;
 async function call(body,token=admin,expected=200,extra={},endpoint=handler){
  const req={method:'POST',headers:{origin:'https://www.fantasmia.it',...(token?{authorization:'Bearer '+token}:{})},query:{},body,...extra};
  const res={statusCode:200,headers:{},setHeader(k,v){this.headers[k]=v;},status(n){this.statusCode=n;return this;},json(data){this.body=data;return this;},end(){return this;}};

@@ -1,3 +1,4 @@
+import adminSecurity, {adminSecurityActions,startAdminLogin,allowAdminPasswordAttempt,verifyAdminSession,isAdminBearer} from '../../lib/adminSecurity.js';
 /** TRACE 2.4: import ESM espliciti per il runtime Node.js; logica operativa invariata. */
 /** FANTASMIA TRACE 5B-R2 / 2.3 — AI/api/admin/login.ts.
  * Il solo URL diagnostico viene riscritto qui da Vercel; login e altre action
@@ -338,7 +339,7 @@ function timingSafeEqualHex(aHex: string, bHex: string): boolean {
   ==================================================
 */
 
-function verifyAdminBearer(req: NextApiRequest): boolean {
+async function verifyAdminBearer(req: NextApiRequest): Promise<boolean> {
 /* TRACE 2.1 */ __fantasmiaTracePoint("api/admin/login.ts","verifyAdminBearer_L305_C1");
 
   const auth = String(req.headers.authorization || "").trim();
@@ -391,7 +392,7 @@ function verifyAdminBearer(req: NextApiRequest): boolean {
     return false;
   }
 
-  return true;
+  return verifyAdminSession(redis,req);
 }
 
 function verifySuBearer(req: NextApiRequest): { ok: boolean; su_name?: string } {
@@ -531,7 +532,12 @@ function resolveHubUrl(record: any): string | undefined {
   if (req.query?.__fantasmia_ct_create_endpoint === '1') return continuaTuCreateHandler(req,res);
   if (req.query?.__fantasmia_ct_collab_endpoint === '1') return continuaTuCollaborate(req,res);
   if (req.query?.__fantasmia_ct_guest_endpoint === '1') return continuaTuGuest(req,res);
-  if (req.query?.__fantasmia_trace_endpoint === '1') return traceEndpoint(req,res);
+  if (req.query?.__fantasmia_trace_endpoint === '1') {
+    if(req.method!=='OPTIONS'&&isAdminBearer(req)&&!await verifyAdminSession(redis,req)){
+      applyCors(req,res);return res.status(401).json({error:'Verifica ADMIN richiesta.'});
+    }
+    return traceEndpoint(req,res);
+  }
 /* TRACE 2.1 */ __fantasmiaTracePoint("api/admin/login.ts","handler_L475_C1");
 
   const cors = applyCors(req, res);
@@ -563,6 +569,7 @@ function resolveHubUrl(record: any): string | undefined {
   }
 
   const isProd = process.env.NODE_ENV === "production";
+  if(adminSecurityActions.has(body?.action))return adminSecurity(req,res,redis,body);
 
   /*
     ==================================================
@@ -573,7 +580,7 @@ function resolveHubUrl(record: any): string | undefined {
   */
   // ADMIN CRUD separato: non restituisce credenziali o JWT SU all'amministratore.
   if (String(body?.action || '').startsWith('admin_su_') || body?.action === 'su_create') {
-    if (!verifyAdminBearer(req)) return res.status(401).json({error:'Accesso riservato all’ADMIN.'});
+    if (!await verifyAdminBearer(req)) return res.status(401).json({error:'Accesso riservato all’ADMIN.'});
     return adminSuperusers(req,res,redis,body.action==='su_create'?{...body,action:'admin_su_create'}:body);
   }
   // Il blocco riguarda le sole operazioni SU. NSU già autorizzati restano operativi.
@@ -1283,6 +1290,7 @@ function resolveHubUrl(record: any): string | undefined {
     Compatibilità con vecchio login ADMIN basato su password.
     Consigliato impostare sempre ADMIN_PASSWORD_PLAIN in Vercel.
   */
+  if(!await allowAdminPasswordAttempt(redis,req))return res.status(429).json({error:'Troppi tentativi di accesso. Attendi prima di riprovare.'});
   const password = String(body?.password ?? "").trim();
 
   if (!password) {
@@ -1301,37 +1309,7 @@ function resolveHubUrl(record: any): string | undefined {
     return res.status(500).json({ error: "Missing ADMIN_JWT_SECRET" });
   }
 
-  const nowSec = Math.floor(Date.now() / 1000);
-  const exp = nowSec + 60 * 60;
-
-  const token = signJwt(
-    {
-      role: "ADMIN",
-      iat: nowSec,
-      exp,
-    },
-    jwtSecret
-  );
-
-  res.setHeader(
-    "Set-Cookie",
-    cookie.serialize("admin_jwt", token, {
-      httpOnly: true,
-      secure: isProd,
-      sameSite: "none",
-      path: "/",
-      maxAge: 60 * 60,
-    })
-  );
-
-  const hubUrl = process.env.DEFAULT_HUB_URL || undefined;
-
-  return res.status(200).json({
-    success: true,
-    token,
-    role: "ADMIN",
-    ...(hubUrl ? { hub_url: hubUrl } : {}),
-  });
+  return startAdminLogin(redis,req,res);
 }
 
 export default __fantasmiaWithTrace("api/admin/login.ts",handler);

@@ -8,6 +8,7 @@ import traceEndpoint from '../../lib/traceEndpoint.js';
 import continuaTuCreateHandler from '../../lib/continuaTuCreate.js';
 import continuaTuCollaborate from '../../lib/continuaTuCollaborate.js';
 import continuaTuGuest from '../../lib/continuaTuGuest.js';
+import trialAccess from '../../lib/trialAccess.js';
 import adminSuperusers, {suAccessAllowed, saveSuOwnedRecord, removeNsuRecord} from '../../lib/adminSuperusers.js';
 /** FANTASMIA TRACE 5B-R2 / 2.1 — AI/api/admin/login.ts.
  * Solo osservatori di ingresso/errori; argomenti e risultati originali conservati. */
@@ -532,6 +533,7 @@ function resolveHubUrl(record: any): string | undefined {
   if (req.query?.__fantasmia_ct_create_endpoint === '1') return continuaTuCreateHandler(req,res);
   if (req.query?.__fantasmia_ct_collab_endpoint === '1') return continuaTuCollaborate(req,res);
   if (req.query?.__fantasmia_ct_guest_endpoint === '1') return continuaTuGuest(req,res);
+  if (req.query?.__fantasmia_trial_endpoint === '1') return trialAccess(req,res);
   if (req.query?.__fantasmia_trace_endpoint === '1') {
     if(req.method!=='OPTIONS'&&isAdminBearer(req)&&!await verifyAdminSession(redis,req)){
       applyCors(req,res);return res.status(401).json({error:'Verifica ADMIN richiesta.'});

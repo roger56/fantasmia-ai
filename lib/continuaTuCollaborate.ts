@@ -1,3 +1,4 @@
+import {joinStorySteps} from './storySteps.js';
 /**
  * FANTASMIA — CONTINUA TU — API COLLABORAZIONE
  * Percorso: AI/lib/continuaTuCollaborate.ts
@@ -152,7 +153,7 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
         `,[body.story_id]);
         const contributions=(parts.rows||[]).map(([sequence,content,author])=>({sequence_number:Number(sequence),content:content||"",author:author||""}));
         return res.status(200).json({ok:true,story_id:body.story_id,title:owned.rows[0][1],status:owned.rows[0][2],
-          contributions,contribution_count:contributions.length,text:contributions.map(c=>c.content).join(" "),
+          contributions,contribution_count:contributions.length,text:joinStorySteps(contributions.map(c=>c.content)),
           owner_nsu_id:owner.nsuId,owner_su_name:owner.suName});
       }
       const resetToken=crypto.randomBytes(32).toString("base64url");
@@ -260,7 +261,7 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
       return res.status(200).json({
         ok:true,story_id:storyId,title:owned.rows[0][1],
         status:owned.rows[0][2],contribution_count:normalized.length,
-        text:normalized.map(c=>c.content).join(" "),
+        text:joinStorySteps(normalized.map(c=>c.content)),
         contributions:normalized,
         owner_nsu_id:owner.nsuId,
         owner_su_name:owner.suName,
@@ -526,4 +527,5 @@ export default async function continuaTuCollaborate(req:NextApiRequest,res:NextA
     });
   }
 }
+
 

@@ -13,6 +13,17 @@ const get=key=>{if(expiries.has(key)&&time>=expiries.get(key)){records.delete(ke
 const redis={get:async key=>get(key),exists:async key=>get(key)!==null?1:0,
  set:async(key,value,options={})=>{if(options.nx&&get(key)!==null)return null;records.set(key,structuredClone(value));if(options.ex)expiries.set(key,time+options.ex*1000);else expiries.delete(key);return 'OK';},
  eval:async(script,keys,args)=>{
+  if(script.includes('TRIAL_TWO_BROWSERS')){
+   const r=get(keys[0]);if(!r)return [401,'',0,0];if(r.revoked===true)return [403,'',0,0];
+   if(r.source!=='free-trial'||r.permanent===true||r.username!==args[0]||r.su_name!==args[1])return [401,'',0,0];
+   const browsers=Array.isArray(r.trial_browser_hashes)?[...r.trial_browser_hashes]:[];let slot=browsers.indexOf(args[2])+1;
+   if(args[3]==='release'){if(slot){browsers.splice(slot-1,1);records.set(keys[0],{...r,trial_browser_hashes:browsers,updated_at:Number(args[4])});}return [200,'',0,browsers.length];}
+   const active=typeof r.first_login_at==='string'&&typeof r.expires_at==='string';
+   if(active? !Number.isFinite(Date.parse(r.expires_at))||r.expires_at<=args[5] : !Number(args[7])||Number(args[4])>Number(args[7]))return [410,'',0,0];
+   if(!slot){if(browsers.length>=2)return [409,'',0,browsers.length];if(args[8]!=='1')return [428,'',0,browsers.length];browsers.push(args[2]);slot=browsers.length;}
+   if(!active)Object.assign(r,{first_login_at:args[5],expires_at:args[6],activated_at:Number(args[4])});
+   Object.assign(r,{trial_browser_hashes:browsers,updated_at:Number(args[4])});records.set(keys[0],structuredClone(r));return [200,JSON.stringify(r),slot,browsers.length];
+  }
   if(script.includes('n>=5')){const n=get(keys[0])||0;if(n>=5)return 0;records.set(keys[0],n+1);if(n===0)expiries.set(keys[0],time+Number(args[0])*1000);return 1;}
   if(script.includes("'DECR'")){const n=get(keys[0])||0;if(n>0)records.set(keys[0],n-1);return Math.max(0,n-1);}
   if(script.includes("'INCR'")){const n=(get(keys[0])||0)+1;records.set(keys[0],n);if(n===1)expiries.set(keys[0],time+Number(args[0])*1000);return n;}
@@ -33,6 +44,7 @@ for(const [file,out]of [['../lib/trialAccess.ts','trial'],['../api/openai/claim-
 const trial=(await import(path.join(generated,'dispatch.mjs'))).default,claim=(await import(path.join(generated,'claim.mjs'))).default;
 let checks=0;
 async function call(body,status=200,options={}){
+ if(options.claim)body={browser_id:'a'.repeat(64),open_browser:true,...body};
  const req={method:'POST',query:{__fantasmia_trial_endpoint:'1'},headers:{origin:'https://fantasmia-test-rogers-projects-68a7bd87.vercel.app','x-forwarded-for':crypto.randomUUID(),...(options.admin?{authorization:'Bearer '+options.admin}:{})},body,...options.req};
  const res={statusCode:200,headers:{},setHeader(k,v){this.headers[k]=v;},status(n){this.statusCode=n;return this;},json(body){this.body=body;return this;},end(){return this;}};
  await (options.claim?claim:trial)(req,res);assert.equal(res.statusCode,status,JSON.stringify(res.body));checks++;return res.body;
@@ -91,7 +103,32 @@ try{
  await redis.set('ot_access:'+oldId,oldRecord);await redis.set(pfx+'username:'+oldUser,oldId);
  const oldLogin=await call({action:'login',username:oldUser,password:oldPassword});const oldPayload=JSON.parse(Buffer.from(oldLogin.token.split('.')[0],'base64url'));assert.equal(oldPayload.access_id,oldId);
  await call({token:oldLogin.token},200,{claim:true});
+ // Link e PIN convergono sul medesimo claim: due browser, poi blocco.
+ await call(register('browsers@example.test'));const multi=delivered();
+ const first=await call({token:multi.token},200,{claim:true});assert.equal(first.trial_browser_slot,1);assert.equal(first.active_browser_count,1);
+ const pinToken=(await call({action:'login',username:multi.username,password:multi.password})).token;assert.equal(pinToken,multi.token);
+ const second=await call({token:pinToken,browser_id:'b'.repeat(64)},200,{claim:true});assert.equal(second.trial_browser_slot,2);assert.equal(second.active_browser_count,2);assert.equal(second.expires_at,first.expires_at);
+ await call({token:multi.token,browser_id:'c'.repeat(64)},409,{claim:true});
+ const tab=await call({token:multi.token},200,{claim:true});assert.equal(tab.active_browser_count,2);assert.equal(tab.trial_browser_slot,1);
+ await call({token:multi.token,browser_id:''},400,{claim:true});
+ await call({token:multi.token,action:'release_browser',browser_id:'f'.repeat(64)},200,{claim:true}); // Non libera posti altrui.
+ await call({token:multi.token,browser_id:'c'.repeat(64)},409,{claim:true});
+ const beforeRelease=get('ot_access:'+multi.payload.access_id);assert(!JSON.stringify(beforeRelease.trial_browser_hashes).includes('a'.repeat(64)));
+ await call({token:multi.token,action:'release_browser'},200,{claim:true});
+ await call({token:multi.token,open_browser:false},428,{claim:true}); // Vecchia riconvalida dopo Esci: non rientra da sola.
+ time+=60000;const third=await call({token:multi.token,browser_id:'c'.repeat(64)},200,{claim:true});assert.equal(third.active_browser_count,2);assert.equal(third.expires_at,first.expires_at);assert.equal(third.first_login_at,first.first_login_at);
+ await call({token:multi.token},409,{claim:true});
+ // Tre primi accessi in parallelo: la prenotazione atomica concede solo due posti.
+ await call(register('race@example.test'));const race=delivered();
+ const simultaneous=await Promise.all(['1','2','3'].map((h,i)=>call({token:race.token,browser_id:h.repeat(64)},i<2?200:409,{claim:true})));
+ assert.deepEqual(simultaneous.slice(0,2).map(s=>s.trial_browser_slot),[1,2]);assert.equal(get('ot_access:'+race.payload.access_id).trial_browser_hashes.length,2);
+ assert.equal(simultaneous[0].expires_at,simultaneous[1].expires_at);
+ // Il limite nuovo riguarda la Prova; un altro OTL conserva il protocollo precedente.
+ const normalId=crypto.randomUUID(),normalPayload={...race.payload,access_id:normalId,source:'ct-guest'};
+ const normalJson=JSON.stringify(normalPayload),normalToken=Buffer.from(normalJson).toString('base64url')+'.'+crypto.createHmac('sha256',process.env.NSU_ONE_TIME_SECRET).update(normalJson).digest('base64url');
+ await redis.set('ot_access:'+normalId,{...get('ot_access:'+race.payload.access_id),access_id:normalId,source:'ct-guest'});
+ const normal=await call({token:normalToken,browser_id:undefined},200,{claim:true});assert.equal(normal.trial_browser_slot,undefined);
  process.env.VERCEL_ENV='production';const prodAdmin=jwt({role:'ADMIN',exp:Math.floor(time/1000)+604800,admin_mfa:true,admin_mfa_env:'production',jti:'prod'});await redis.set('admin:security:v1:production:session:prod',{version:'initial'});
  assert.deepEqual(await call({action:'settings_get'},200,{admin:prodAdmin,req:{headers:{origin:'https://www.fantasmia.it',authorization:'Bearer '+prodAdmin}}}),{ok:true,activation_hours:24,session_hours:24});
- console.log(`PASS ${checks} richieste: prova GHOST, email/PIN 0007, alias, cinque errori globali e link ancora valido, vecchie credenziali, hash, OTL immutabile, 24+24 ore, scadenze, revoca, limiti, errori email e parametri ADMIN isolati.`);
+ console.log(`PASS ${checks} richieste: due browser link/PIN, terzo bloccato, schede e rientro, rilascio del solo posto corrente, concorrenza, scadenza immutata, OTL preesistenti, email/PIN 0007, alias, cinque errori, revoca e parametri ADMIN.`);
 }finally{crypto.randomInt=originalRandomInt;Date.now=now;await fs.rm(generated,{recursive:true,force:true});}

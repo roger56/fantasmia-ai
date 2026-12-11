@@ -4,6 +4,7 @@
 import {tracePoint as __fantasmiaTracePoint,withTrace as __fantasmiaWithTrace,withTraceRequest as __fantasmiaWithTraceRequest} from "../../lib/traceRuntime.js";
 /** TRACE 5B-R2 / 2.1: config OTL dopo claim esistente. */
 import {sessionTraceForToken} from '../../lib/traceRuntime.js';
+import {manageTrialBrowser,validTrialBrowserId} from '../../lib/trialBrowsers.js';
 import type { NextApiRequest, NextApiResponse } from "next";
 import crypto from "crypto";
 import { Redis } from "@upstash/redis";
@@ -86,10 +87,13 @@ type ApiOk = {
   client_email?: string;
   su_email?: string;
   created_by: "SU";
+  trial_browser_slot?: number;
+  active_browser_count?: number;
+  max_browsers?: number;
 };
 
 type ApiErr = { ok: false; error: string };
-type Body = { token?: string };
+type Body = { token?: string; browser_id?: string; action?: 'release_browser'; open_browser?: boolean };
 
 // CORS allowlist
 const allowedOrigins: Array<string | RegExp> = [
@@ -167,7 +171,7 @@ function normalizeOptionalString(value: unknown): string | undefined {
 
 
 
-  async function handler(req: NextApiRequest, res: NextApiResponse<ApiOk | ApiErr>) {
+  async function handler(req: NextApiRequest, res: NextApiResponse<ApiOk | ApiErr | {ok:true;released:true}>) {
 /* TRACE 2.1 */ __fantasmiaTracePoint("api/openai/claim-link-one-time.ts","handler_L156_C1");
 
   const corsOk = setCors(req, res);
@@ -260,7 +264,7 @@ function normalizeOptionalString(value: unknown): string | undefined {
       error: "Token payload not valid",
     });
   }
-  const accessRecord = await redis.get<any>(`ot_access:${access_id}`);
+  let accessRecord = await redis.get<any>(`ot_access:${access_id}`);
 
   if (!accessRecord) {
     return res.status(401).json({
@@ -285,6 +289,21 @@ function normalizeOptionalString(value: unknown): string | undefined {
       error: "Remote access mismatch",
     });
   }
+  // La Prova usa al massimo due browser, tanto dal link quanto da email/PIN.
+  // Gli altri OTL e gli NSU permanenti mantengono le regole già esistenti.
+  let browserInfo: {trial_browser_slot:number;active_browser_count:number;max_browsers:number}|undefined;
+  if (accessRecord.source === 'free-trial' && !permanent) {
+    if (!validTrialBrowserId(body.browser_id)) return res.status(400).json({ok:false,error:'Aggiorna questa pagina per verificare il browser della prova.'});
+    const managed = await manageTrialBrowser(redis,{accessId:access_id,username,suName:su_name,browserId:body.browser_id,release:body.action==='release_browser',open:body.open_browser===true,now,ttlHours:ttl_h,inviteExp});
+    if (managed.status !== 200) return res.status(managed.status).json({ok:false,error:managed.status===409
+      ? 'Questa prova è già aperta in due browser. Premi «Esci dalla prova» in uno dei due prima di entrare qui.'
+      : managed.status===428 ? 'Riapri il collegamento personale o accedi con email e PIN per entrare nella prova da questo browser.'
+      : managed.status===410 ? 'Questa prova è scaduta.' : 'Accesso di prova non disponibile.'});
+    if (body.action === 'release_browser') return res.status(200).json({ok:true,released:true});
+    accessRecord=managed.record;
+    browserInfo={trial_browser_slot:managed.slot,active_browser_count:managed.count,max_browsers:2};
+  } else if (body.action === 'release_browser') return res.status(400).json({ok:false,error:'Operazione non disponibile per questo accesso.'});
+
   // Se l'accesso non è ancora stato attivato, l'invito deve essere
   // utilizzato entro la finestra prevista dalla creazione.
   const hasExistingSession =
@@ -347,7 +366,9 @@ function normalizeOptionalString(value: unknown): string | undefined {
     client_email,
     su_email,
     created_by: "SU",
+    ...browserInfo,
   });
 }
 
 export default __fantasmiaWithTrace("api/openai/claim-link-one-time.ts",handler);
+

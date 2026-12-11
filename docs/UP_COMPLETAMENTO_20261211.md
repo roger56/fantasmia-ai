@@ -1,5 +1,7 @@
 # Completamento UP — 11 dicembre 2026
 
+Correzione successiva al primo collaudo: [massimo due browser per Prova e avviso sugli archivi separati](PROVA_DUE_BROWSER_20261211.md), con terzo bloccato e uscita esplicita per liberare il posto.
+
 Branch dedicato WEB/API: `feat/up-completamento-20261211`. Consolidato nell’anteprima `feat/up-prova-salvataggi-20261209` per conservare indirizzo, configurazione e sessioni di test. Non è un rilascio in produzione.
 
 ## Comportamento

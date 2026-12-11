@@ -51,6 +51,14 @@ Nessuna email reale e nessuna modifica a Redis/Neon remoti da parte dei test aut
 
 ## Collaudo utente
 
+### Correzione del primo collaudo: risposta Redis
+
+L’utente ha segnalato «Accesso non disponibile — errore di rete» in entrambi i browser. I log Vercel dell’11 dicembre confermano `SyntaxError: "[object Object]" is not valid JSON` in `manageTrialBrowser`: il client Upstash aveva già decodificato il JSON dentro la risposta EVAL. Il successivo `JSON.parse` provocava un errore 500 dopo la corretta registrazione del posto browser.
+
+Corretto il solo adattatore API: accetta sia l’oggetto già decodificato sia la stringa JSON. Nessuna modifica alle regole dei due browser, ai posti registrati o alla scadenza. Nessun reset dei dati e nessuna nuova registrazione necessaria.
+
+La regressione è stata riprodotta usando il client `@upstash/redis` reale con trasporto locale simulato: il codice precedente fallisce con lo stesso errore dei log, quello corretto supera **73 richieste**, comprese entrambe le rappresentazioni della risposta. Ripassato anche il test Lua reale. TypeScript API: stesse diagnostiche del baseline locale. WEB invariato; il test manuale va ripetuto con il link/credenziali già ricevuti.
+
 1. Ctrl+F5 in entrambi i browser già aperti. Riaprire la prova dal link nel primo e da email/PIN nel secondo.
 2. Nel secondo deve apparire l’avviso sugli archivi separati; premere «Ho capito, continua».
 3. Aprire lo stesso accesso in un terzo browser o contesto privato: deve essere bloccato. Una seconda scheda nello stesso browser resta ammessa.

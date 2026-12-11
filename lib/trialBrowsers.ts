@@ -9,7 +9,7 @@ import type {Redis} from '@upstash/redis';
 export const validTrialBrowserId=(value:unknown):value is string=>typeof value==='string'&&/^[0-9a-f]{64}$/.test(value);
 export async function manageTrialBrowser(redis:Redis,input:{accessId:string;username:string;suName:string;browserId:string;release:boolean;open:boolean;now:number;ttlHours:number;inviteExp:number}){
  const hash=crypto.createHash('sha256').update(input.browserId).digest('hex');
- const result=await redis.eval<string[],[number,string,number,number]>(`
+ const result=await redis.eval<string[],[number,string|Record<string,unknown>,number,number]>(`
   -- TRIAL_TWO_BROWSERS: lettura, capienza e attivazione sono atomiche.
   local raw=redis.call('GET',KEYS[1]);if not raw then return {401,'',0,0} end
   local r=cjson.decode(raw)
@@ -38,5 +38,8 @@ export async function manageTrialBrowser(redis:Redis,input:{accessId:string;user
   local encoded=cjson.encode(r);redis.call('SET',KEYS[1],encoded)
   return {200,encoded,slot,#browsers}
  `,['ot_access:'+input.accessId],[input.username,input.suName,hash,input.release?'release':'claim',String(input.now),new Date(input.now).toISOString(),new Date(input.now+input.ttlHours*3600000).toISOString(),String(input.inviteExp),input.open?'1':'0']);
- return {status:Number(result[0]),record:result[1]?JSON.parse(result[1]):null,slot:Number(result[2]),count:Number(result[3])};
+ // Upstash deserializza automaticamente anche i JSON contenuti negli array EVAL.
+ // Con opzioni/client differenti può invece arrivare ancora la stringa originale.
+ const record=typeof result[1]==='string'?(result[1]?JSON.parse(result[1]):null):result[1];
+ return {status:Number(result[0]),record,slot:Number(result[2]),count:Number(result[3])};
 }

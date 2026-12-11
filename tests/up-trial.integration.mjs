@@ -3,6 +3,7 @@
  */
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import {Redis as RealRedis} from '@upstash/redis';
 import fs from 'node:fs/promises';import os from 'node:os';import path from 'node:path';
 import {fileURLToPath} from 'node:url';import {build} from 'esbuild';
 process.chdir(path.dirname(fileURLToPath(import.meta.url)));
@@ -30,7 +31,19 @@ const redis={get:async key=>get(key),exists:async key=>get(key)!==null?1:0,
   if(script.includes('su.auth_version')){const su=get(keys[0]);if(get(keys[1])!==null||su&&(su.enabled===false||su.enabled===0||su.enabled==='0'||su.suspended===true)||su?.auth_version&&args[3]!=='1'&&su.auth_version!==args[2])return 0;records.set(keys[2],JSON.parse(args[0]));sets.set(keys[3],new Set([...(sets.get(keys[3])||[]),args[1]]));return 1;}
   throw Error('Unsupported test Lua');
  }};
-globalThis.__trialRedis=redis;const messages=[];let mailFails=false;
+// Client SDK reale, trasporto locale simulato: esercita anche la deserializzazione
+// automatica degli array EVAL, assente nel primo simulatore che mascherava il bug.
+const requester={request:async({body})=>{
+ const [command,script,count,...values]=body;assert.equal(command,'eval');
+ return {result:await redis.eval(script,values.slice(0,count),values.slice(count))};
+}};
+const sdkRedis=new RealRedis(requester);let rawEvalResponse=false,sawDecodedRecord=false;
+globalThis.__trialRedis={...redis,eval:async(script,keys,args)=>{
+ const result=await (rawEvalResponse?redis.eval(script,keys,args):sdkRedis.eval(script,keys,args));
+ if(script.includes('TRIAL_TWO_BROWSERS')&&result[1]&&typeof result[1]==='object')sawDecodedRecord=true;
+ return result;
+}};
+const messages=[];let mailFails=false;
 globalThis.__trialMail={send:async value=>{messages.push(value);return mailFails?{error:{message:'simulated'}}:{error:null};}};
 process.env.VERCEL_ENV='preview';process.env.FANTASMIA_TRACE_ENABLED='0';
 process.env.NSU_ONE_TIME_SECRET=crypto.randomBytes(32).toString('hex');process.env.ADMIN_JWT_SECRET=crypto.randomBytes(32).toString('hex');process.env.RESEND_API_KEY='test-only';
@@ -128,7 +141,10 @@ try{
  const normalJson=JSON.stringify(normalPayload),normalToken=Buffer.from(normalJson).toString('base64url')+'.'+crypto.createHmac('sha256',process.env.NSU_ONE_TIME_SECRET).update(normalJson).digest('base64url');
  await redis.set('ot_access:'+normalId,{...get('ot_access:'+race.payload.access_id),access_id:normalId,source:'ct-guest'});
  const normal=await call({token:normalToken,browser_id:undefined},200,{claim:true});assert.equal(normal.trial_browser_slot,undefined);
+ assert(sawDecodedRecord,'Il client reale deve aver decodificato il record EVAL');
+ rawEvalResponse=true;const rawSession=await call({token:race.token,browser_id:'1'.repeat(64)},200,{claim:true});rawEvalResponse=false;
+ assert.equal(rawSession.expires_at,simultaneous[0].expires_at);
  process.env.VERCEL_ENV='production';const prodAdmin=jwt({role:'ADMIN',exp:Math.floor(time/1000)+604800,admin_mfa:true,admin_mfa_env:'production',jti:'prod'});await redis.set('admin:security:v1:production:session:prod',{version:'initial'});
  assert.deepEqual(await call({action:'settings_get'},200,{admin:prodAdmin,req:{headers:{origin:'https://www.fantasmia.it',authorization:'Bearer '+prodAdmin}}}),{ok:true,activation_hours:24,session_hours:24});
- console.log(`PASS ${checks} richieste: due browser link/PIN, terzo bloccato, schede e rientro, rilascio del solo posto corrente, concorrenza, scadenza immutata, OTL preesistenti, email/PIN 0007, alias, cinque errori, revoca e parametri ADMIN.`);
+ console.log(`PASS ${checks} richieste con SDK Redis reale e trasporto simulato: risposte EVAL già decodificate e raw, due browser link/PIN, terzo bloccato, rilascio, concorrenza, scadenza immutata, OTL precedenti, PIN, revoca e ADMIN.`);
 }finally{crypto.randomInt=originalRandomInt;Date.now=now;await fs.rm(generated,{recursive:true,force:true});}

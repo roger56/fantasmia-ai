@@ -1,3 +1,5 @@
+import {joinStorySteps} from '../../lib/storySteps.js';
+import {verifyAdminSession} from '../../lib/adminSecurity.js';
 /** TRACE 2.4: import ESM espliciti per il runtime Node.js; logica operativa invariata. */
 /** FANTASMIA TRACE 5B-R2 / 2.1 — AI/api/admin/rooms.ts.
  * Solo osservatori di ingresso/errori; argomenti e risultati originali conservati. */
@@ -804,7 +806,7 @@ function maybeAssignObligationForTurn(group: GroupState): ObligationLogEntry | n
   }
   body = body || {};
   const action = String(body.action || "").trim();
-  const isAdmin = verifyAdmin(req);
+  const isAdmin = verifyAdmin(req) && await verifyAdminSession(redis,req);
 
   try {
     /* -------------------- LEGACY SINGLE ROOM -------------------- */
@@ -1057,7 +1059,7 @@ if (action === "create") {
       const text = String(body.text || "").trim();
       if (!text) return res.status(400).json({ error: "empty text" });
 
-      state.story_so_far = (state.story_so_far ? `${state.story_so_far}\n` : "") + text;
+      state.story_so_far = joinStorySteps([state.story_so_far,text]);
       state.turn_ends_at = null;
       state.turn_paused = false;
       state.turn_remaining_ms = null;
@@ -1603,11 +1605,10 @@ if (action === "create") {
 
       // Solo story_so_far (live) viene aggiornato. story_so_far_at_turn_start
       // resta CONGELATO fino al prossimo group_advance_turn.
-      // MOD v5.1: separatore "\n\n" tra contributi di writer diversi
-      // per consentire al client di isolare l'ultimo contributo.
+      // UP9: una sola nuova riga tra contributi, capoversi interni conservati.
       const _prevSSF = (roomState.story_so_far || "").trim();
       const _nextSSF = textToAppend.trim();
-      roomState.story_so_far = _prevSSF ? `${_prevSSF}\n\n${_nextSSF}` : _nextSSF;
+      roomState.story_so_far = joinStorySteps([_prevSSF,_nextSSF]);
       bump(roomState);
       await saveRoom(targetRoom, roomState);
 
@@ -1928,3 +1929,4 @@ if (action === "create") {
 }
 
 export default __fantasmiaWithTrace("api/admin/rooms.ts",handler);
+

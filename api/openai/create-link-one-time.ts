@@ -1,3 +1,4 @@
+import {suAccessAllowed, saveSuOwnedRecord} from '../../lib/adminSuperusers.js';
 /** TRACE 2.4: import ESM espliciti per il runtime Node.js; logica operativa invariata. */
 /** FANTASMIA TRACE 5B-R2 / 2.1 — AI/api/openai/create-link-one-time.ts.
  * Solo osservatori di ingresso/errori; argomenti e risultati originali conservati. */
@@ -307,6 +308,7 @@ if (!suAuth.ok) {
 }
 
 	const suName = suAuth.su_name;
+  if (!await suAccessAllowed(redis,suName,req)) return res.status(403).json({ok:false,error:'Accesso SU sospeso o sessione non più valida.'});
 
   const secret = process.env.NSU_ONE_TIME_SECRET;
   if (!secret) return res.status(500).json({ ok: false, error: "Missing NSU_ONE_TIME_SECRET" });
@@ -334,7 +336,7 @@ if (!suAuth.ok) {
   // Registra l'autorizzazione remota su Redis.
   // Il token completo NON viene salvato.
   // Redis conserva solo i dati minimi necessari per controllo e revoca.
-  await redis.set(`ot_access:${accessId}`, {
+  const accessRecord = {
     access_id: accessId,
     su_name: suName,
     username,
@@ -346,10 +348,11 @@ if (!suAuth.ok) {
     label,
     client_email,
     su_email,
-  });
-  // Indice per rendere gli accessi remoti visibili al medesimo SU
-  // da qualunque browser. Il record completo resta in ot_access:{id}.
-  await redis.sadd(`auth:remote_list:${suName}`, accessId);
+  };
+  const suClaims=JSON.parse(Buffer.from(String(req.headers.authorization).split('.')[1],'base64url').toString());
+  if (!await saveSuOwnedRecord(redis,suName,`ot_access:${accessId}`,`auth:remote_list:${suName}`,accessId,accessRecord,suClaims.auth_version)) {
+    return res.status(403).json({ok:false,error:'Accesso SU sospeso o sessione non più valida.'});
+  }
   const payload = {
     v: 2,
     type: "NSU_ONE_TIME",
@@ -391,3 +394,4 @@ if (!suAuth.ok) {
 }
 
 export default __fantasmiaWithTrace("api/openai/create-link-one-time.ts",handler);
+

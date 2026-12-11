@@ -7,6 +7,10 @@
   },
   "rewrites": [
     {
+      "source": "/api/trial-access",
+      "destination": "/api/admin/login?__fantasmia_trial_endpoint=1"
+    },
+    {
       "source": "/api/continua-tu/guest",
       "destination": "/api/admin/login?__fantasmia_ct_guest_endpoint=1"
     },

@@ -23,6 +23,26 @@ async function limit(redis:Redis,key:string,max:number,seconds:number){
   [prefix()+'limit:'+key],[String(seconds)]);
  return count<=max;
 }
+/** Prenota un tentativo prima dell’hash: al massimo cinque anche in parallelo.
+ * Le riuscite restituiscono la prenotazione; gli errori restano per tutta la prova.
+ * Il claim del link email non usa questo contatore e resta disponibile.
+ */
+async function reservePinAttempt(redis:Redis,accessId:string,seconds:number){
+ return await redis.eval<string[],number>(`
+  local n=tonumber(redis.call('GET',KEYS[1]) or '0')
+  if n>=5 then return 0 end
+  redis.call('INCR',KEYS[1]);if n==0 then redis.call('EXPIRE',KEYS[1],ARGV[1]) end
+  return 1
+ `,[prefix()+'pin-failures:'+accessId],[String(seconds)])===1;
+}
+async function returnPinAttempt(redis:Redis,accessId:string){
+ await redis.eval<string[],number>(`
+  local n=tonumber(redis.call('GET',KEYS[1]) or '0')
+  if n>0 then return redis.call('DECR',KEYS[1]) end;return 0
+ `,[prefix()+'pin-failures:'+accessId],[]);
+}
+// Il segreto del server protegge anche dal dizionario dei soli 10.000 PIN su hash rubati.
+const pinSecret=(pin:string,secret:string)=>crypto.createHmac('sha256',secret).update('fantasmia-trial-pin:'+pin).digest('hex');
 function tokenFor(record:any,secret:string){
  const payload={v:2,type:'NSU_ONE_TIME',username:record.username,access_id:record.access_id,
   su_name:'ghost',ttl_h:record.ttl_h,iat:record.created_at,invite_exp:record.invite_exp,
@@ -68,17 +88,25 @@ export default async function trialAccess(req:NextApiRequest,res:NextApiResponse
   if(!ghostEnabled(ghost))return res.status(503).json({error:'L’accesso di prova non è disponibile in questo momento.'});
 
   if(body.action==='login'){
-   const username=typeof body.username==='string'?body.username.trim():'';
+   const username=typeof body.username==='string'?body.username.trim().toLowerCase():'';
    const password=typeof body.password==='string'?body.password:'';
-   if(!/^prova_[0-9a-f]{24}$/.test(username)||!password||password.length>128)
+   const emailLogin=username.length<=254&&/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(username);
+   const legacyLogin=/^prova_[0-9a-f]{24}$/.test(username);
+   if((!emailLogin&&!legacyLogin)||!password||password.length>128)
     return res.status(401).json({error:'Nome utente o password non validi.'});
    if(!await limit(redis,'user:'+digest(username),10,900))return res.status(429).json({error:'Troppe richieste. Riprova più tardi.'});
-   const accessId=await redis.get<string>(prefix()+'username:'+username);
+   const accessId=await redis.get<string>(prefix()+(emailLogin?'email:'+digest(username):'username:'+username));
    const record=accessId?await redis.get<any>('ot_access:'+accessId):null;
-   const actual=await pbkdf2(password,record?.trial_password_salt||'unknown-trial-user',120000,32,'sha256');
+   const validRecord=record?.source==='free-trial'&&record.su_name==='ghost'&&record.revoked!==true&&
+    (emailLogin?record.trial_credentials_version===2&&record.client_email===username:record.username===username);
+   const pinLogin=validRecord&&record.trial_credentials_version===2;
+   if(pinLogin&&!await reservePinAttempt(redis,accessId!,Math.max(1,Math.ceil((record.invite_exp+record.ttl_h*3600000-Date.now())/1000))))
+    return res.status(429).json({error:'PIN bloccato dopo cinque tentativi errati. Usa il collegamento personale ricevuto via email.'});
+   const actual=await pbkdf2(pinLogin?pinSecret(password,secret):password,record?.trial_password_salt||'unknown-trial-user',120000,32,'sha256');
    const expected=Buffer.from(record?.trial_password_hash||'00'.repeat(32),'hex');
-   if(expected.length!==actual.length||!crypto.timingSafeEqual(actual,expected)||record?.source!=='free-trial'||record?.su_name!=='ghost'||record?.revoked===true)
+   if(expected.length!==actual.length||!crypto.timingSafeEqual(actual,expected)||!validRecord||(pinLogin&&!/^[0-9]{4}$/.test(password)))
     return res.status(401).json({error:'Nome utente o password non validi.'});
+   if(pinLogin)await returnPinAttempt(redis,accessId!);
    const expiry=record.first_login_at?Date.parse(record.expires_at):record.invite_exp;
    if(!Number.isFinite(expiry)||Date.now()>=expiry)return res.status(410).json({error:'Il tuo accesso di prova è scaduto.'});
    // Il normale claim OTL attiva la sessione soltanto al primo accesso.
@@ -94,23 +122,23 @@ export default async function trialAccess(req:NextApiRequest,res:NextApiResponse
   const config=await settings(redis),mailKey=prefix()+'mail:'+digest(email);
   if(!await redis.set(mailKey,'pending',{nx:true,ex:(config.activation_hours+config.session_hours)*3600}))
    return res.status(429).json({error:'Una richiesta per questa email è già stata inviata. Controlla la posta e lo spam.'});
-  const accessId=crypto.randomUUID(),now=Date.now(),username='prova_'+crypto.randomBytes(12).toString('hex');
-  const password=crypto.randomBytes(15).toString('base64url'),salt=crypto.randomBytes(16).toString('hex');
-  const hash=(await pbkdf2(password,salt,120000,32,'sha256')).toString('hex');
+  const accessId=crypto.randomUUID(),now=Date.now(),username=name;
+  const password=crypto.randomInt(10000).toString().padStart(4,'0'),salt=crypto.randomBytes(16).toString('hex');
+  const hash=(await pbkdf2(pinSecret(password,secret),salt,120000,32,'sha256')).toString('hex');
   const record={access_id:accessId,su_name:'ghost',username,display_name:name,revoked:false,created_at:now,
    invite_exp:now+config.activation_hours*3600000,ttl_h:config.session_hours,permanent:false,
    label:'Prova autonoma Fantasmia',client_email:email,...(ghost.su_email?{su_email:ghost.su_email}:{}),
-   source:'free-trial',consent_at:new Date(now).toISOString(),trial_password_salt:salt,trial_password_hash:hash};
+   source:'free-trial',trial_credentials_version:2,consent_at:new Date(now).toISOString(),trial_password_salt:salt,trial_password_hash:hash};
   let recorded=false;
   try{
    if(!await saveSuOwnedRecord(redis,'ghost','ot_access:'+accessId,'auth:remote_list:ghost',accessId,record,undefined,true))throw Error('TRIAL_SU_DISABLED');
    recorded=true;
    // Indice delle credenziali: nessuna seconda utenza NSU con scadenze autonome.
-   await redis.set(prefix()+'username:'+username,accessId,{ex:(config.activation_hours+config.session_hours)*3600});
+   await redis.set(prefix()+'email:'+digest(email),accessId,{ex:(config.activation_hours+config.session_hours)*3600});
    const link=origin+'/one-time?token='+encodeURIComponent(tokenFor(record,secret));
    const {error}=await new Resend(process.env.RESEND_API_KEY).emails.send({
     from:'FantasMia <noreply@fantasmia.it>',to:[email],subject:'La tua prova personale di Fantasmia',
-    text:`Ciao ${name},\n\nprova a inventare una storia: vedrai che ti piace.\n\nApri questo collegamento entro ${config.activation_hours} ore:\n${link}\n\nDal primo accesso avrai ${config.session_hours} ore per usare Fantasmia.\n\nNome utente: ${username}\nPassword: ${password}\n\nPuoi anche entrare da Profili → Prova Fantasmia → Ho già ricevuto l’accesso. Queste credenziali riaprono la stessa prova e non ne prolungano la durata.\n\nLink e credenziali sono personali: non inoltrarli. Se non hai richiesto la prova, ignora questa email.\nFantasmia`
+    text:`Ciao ${name},\n\nprova a inventare una storia: vedrai che ti piace.\n\nApri questo collegamento entro ${config.activation_hours} ore:\n${link}\n\nDal primo accesso avrai ${config.session_hours} ore per usare Fantasmia.\n\nNome utente: ${email}\nPIN: ${password}\nNome o alias nelle storie: ${name}\n\nPuoi anche entrare da Profili → Prova Fantasmia → Ho già ricevuto l’accesso con la tua email e il PIN. Riaprirai la stessa prova, senza prolungarne la durata. Dopo cinque PIN errati usa il collegamento di questa email.\n\nLink e PIN sono personali: non inoltrarli. Se non hai richiesto la prova, ignora questa email.\nFantasmia`
    });
    if(error)throw Error('TRIAL_MAIL_FAILED');
    return res.status(200).json({ok:true,message:'Ti abbiamo inviato un’email con il link e le credenziali personali. Controlla anche la cartella spam.'});
